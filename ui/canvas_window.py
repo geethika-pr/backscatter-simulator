@@ -74,16 +74,14 @@ from core.modulation_middleware import (
 from core.signal_probe import SignalProbe
 
 # Types excluded from the drag palette, and why:
-# - tag_analog/rx_analog: different payload shape (Signal_In/float, not
-#   Data_In/byte) that TopologyMiddleware's node loop doesn't support
-#   (raises NotImplementedError) -- same gap as main_window.py's
-#   modulation dropdown leaving "Analog" out.
 # - pie_decoder: not a standalone node -- every tag_* hier-block already
 #   builds its own internally, wired to that tag's own enable_gated.
 # - packet_hex_decoder: no longer user-wired. Its settings live as
 #   NodeItem.decoder_params on the rx_* it decodes for (see
 #   NodeInspector.show_node()); scene_to_topology() auto-creates and
-#   wires one per receiver, same as the Tx_Leakage auto-wire.
+#   wires one per receiver, same as the Tx_Leakage auto-wire. (Receivers
+#   with no decoder_params at all -- rx_analog/rx_analog_fm, whose
+#   Data_Out is a float sensor value, not a bitstream -- get no decoder.)
 # - channel: every sender->tag_* or tag_*->rx_* edge now implicitly IS a
 #   channel (see EdgeItem.channel_params/role) -- scene_to_topology()
 #   creates and wires one per edge automatically, with per-tag distance/
@@ -93,8 +91,7 @@ from core.signal_probe import SignalProbe
 #   layout with explicit channel boxes keeps working; only new
 #   placements lose it from the palette.
 PLACEABLE_NODE_TYPES = [t for t in registry.NODE_TYPES
-                         if t not in ("tag_analog", "rx_analog", "pie_decoder",
-                                      "packet_hex_decoder", "channel")]
+                         if t not in ("pie_decoder", "packet_hex_decoder", "channel")]
 
 # A combined "reader" (one sender + one rx_*, see CanvasWindow.
 # add_reader()) is a UI-only wrapper, not a real registry.NODE_TYPES
@@ -103,17 +100,29 @@ PLACEABLE_NODE_TYPES = [t for t in registry.NODE_TYPES
 # deliberately not a NODE_TYPES key, so it can't collide with a real one.
 READER_PLACEHOLDER_TYPE = "reader"
 
+# The modulation-mapped analog tags: tag_analog is the amplitude-mapped
+# (AM) one, tag_analog_fm the frequency-mapped (Voigt-style) one. Both
+# take a continuous sensor waveform on Signal_In, fed by the middleware's
+# built-in signal generator (NodeItem.analog_sensor_mode/analog_sensor_hz
+# -- the "Sensor source" inspector section), not bits.
+ANALOG_TAG_TYPES = ("tag_analog", "tag_analog_fm")
+
 # Ports always wired automatically, never by hand: tag_*'s Data_In (by
-# TopologyMiddleware, from that node's payload) and every sender's
+# TopologyMiddleware, from that node's payload; the analog tags' Signal_In
+# from the built-in signal generator) and every sender's
 # Tx_Leakage_Out -> every rx_*'s Tx_Leakage_In (by scene_to_topology()).
 # Rendered greyed-out and excluded from drag/snap handling, but still
 # visible rather than hidden outright.
 AUTO_WIRED_PORTS = {
     "tag_ook": {"Data_In"}, "tag_bpsk": {"Data_In"},
     "tag_fm0": {"Data_In"}, "tag_miller": {"Data_In"},
+    "tag_fsk": {"Data_In"}, "tag_analog": {"Signal_In"},
+    "tag_analog_fm": {"Signal_In"},
     "sender": {"Tx_Leakage_Out"},
     "rx_ook": {"Tx_Leakage_In"}, "rx_bpsk": {"Tx_Leakage_In"},
     "rx_fm0": {"Tx_Leakage_In"}, "rx_miller": {"Tx_Leakage_In"},
+    "rx_fsk": {"Tx_Leakage_In"}, "rx_analog": {"Tx_Leakage_In"},
+    "rx_analog_fm": {"Tx_Leakage_In"},
 }
 
 # Known-good starting values for a freshly-dropped node, layered on top
@@ -133,6 +142,13 @@ NODE_SEED_OVERRIDES = {
     "tag_bpsk": dict(DEFAULT_TAG_OVERRIDES),
     "tag_fm0": dict(DEFAULT_TAG_OVERRIDES),
     "tag_miller": dict(DEFAULT_TAG_OVERRIDES),
+    "tag_fsk": dict(DEFAULT_TAG_OVERRIDES),
+    # Analog tags: packet_bits IS the whole burst (a tone/waveform, no
+    # payload) -- the override gives a 1 s burst at 10 kbps, long enough
+    # for the receiver to track (an FFT is ~2 ms; the AM rx's envelope
+    # needs a few cycles of the sensor wave).
+    "tag_analog": dict(DEFAULT_TAG_OVERRIDES),
+    "tag_analog_fm": dict(DEFAULT_TAG_OVERRIDES),
     # A freshly-dropped STANDALONE rx_* seeds si_enable=0 (overriding the
     # registry's own default of 1) -- no co-located sender means nothing
     # to self-interference-cancel, and si_enable/si_isolation_db are
@@ -145,6 +161,9 @@ NODE_SEED_OVERRIDES = {
     "rx_bpsk": {"si_isolation_db": SI_ISOLATION_DEFAULTS["BPSK"], "si_enable": 0},
     "rx_fm0": {"si_isolation_db": SI_ISOLATION_DEFAULTS["FM0"], "si_enable": 0},
     "rx_miller": {"si_isolation_db": SI_ISOLATION_DEFAULTS["Miller"], "si_enable": 0},
+    "rx_fsk": {"si_isolation_db": SI_ISOLATION_DEFAULTS["FSK"], "si_enable": 0},
+    "rx_analog": {"si_isolation_db": 30.0, "si_enable": 0},
+    "rx_analog_fm": {"si_isolation_db": SI_ISOLATION_DEFAULTS["Analog FM"], "si_enable": 0},
 }
 
 # Canvas-to-physical scale (screen pixels per simulated meter), not a
@@ -398,17 +417,24 @@ PARAM_DECIMALS = {"distance": 2,
 # attenuation), 1 is LOS-present (Rician), 2 is no-LOS (Rayleigh).
 ENUM_PARAMS = {
     "fading_type_c1": ["Clear (no fading)", "Rician (LOS present)", "Rayleigh (no LOS)"],
+    # tag_analog_fm's gamma preset selector (from its .block.yml): which
+    # pair of reflection coefficients the switch swings between.
+    "analog_mode": ["Amplitude preset", "Phase preset", "Custom gammas"],
 }
 
-# Per-node modulation switcher (NodeInspector, any tag_*/rx_*). Analog
-# is left out, same reason as PLACEABLE_NODE_TYPES.
+# Per-node modulation switcher (NodeInspector, any tag_*/rx_*). The analog
+# entries work both ways: a bit tag switched to Analog AM/FM drops its
+# payload (it has none -- the signal generator feeds the sensor input),
+# and an analog tag switched back to bits gets a fresh default payload
+# (see _convert_node_modulation()'s analog cleanup).
 #
 # Scoped to ONE node only, never cascading to a connected rx/tag:
 # carries over params shared by name, reseeds new ones, and re-points
 # edges by matching old/new ports POSITIONALLY per direction (handles
 # tag_fm0/tag_miller's "Reflection_Out" vs tag_ook/tag_bpsk's "out" --
 # same slot, different name). See _convert_node_modulation().
-MODULATION_CHOICES = ["OOK", "BPSK", "FM0", "Miller"]
+MODULATION_CHOICES = ["OOK", "BPSK", "FM0", "Miller", "FSK",
+                      "Analog AM", "Analog FM"]
 
 # type_name -> modulation key, the reverse of registry.MODULATION_MAP,
 # so the inspector can preselect the right combo entry for whichever
@@ -675,7 +701,8 @@ def _decode_snr_db(distance_m, tx_power_send,
                     fwd_freq, fwd_g_reader_dbi, fwd_g_tag_dbi,
                     gamma0_mag, gamma0_phase_deg, gamma1_mag, gamma1_phase_deg,
                     ret_freq, ret_g_reader_dbi, ret_g_tag_dbi, ret_noise_volt_c1,
-                    fwd_distance_m=None, fwd_path_loss_exp=2.0, ret_path_loss_exp=2.0):
+                    fwd_distance_m=None, fwd_path_loss_exp=2.0, ret_path_loss_exp=2.0,
+                    swing_scale=1.0):
     """SNR (dB) of the information-bearing backscattered signal arriving
     back at the receiver, `distance_m` meters out on the return leg --
     the return-leg, SNR-flavored counterpart to _harvested_power()'s
@@ -685,6 +712,16 @@ def _decode_snr_db(distance_m, tx_power_send,
     distance onto both legs), and it's the natural assumption for a
     standalone sender/rx pair too -- pass it explicitly only for a
     genuinely bistatic setup where the two legs differ.
+
+    swing_scale: fraction of the raw |Gamma1 - Gamma0| swing that
+    actually reaches the receiver as AC signal. 1.0 for the classic
+    same-frequency tags (the whole swing is information). 2/pi (~-3.9 dB)
+    for a 50%-duty square-wave subcarrier tag (tag_fsk/tag_analog_fm):
+    the fundamental of a 0..1 square wave has amplitude 2/pi of the full
+    swing, so the tone carrying the bits/sensor value is that much
+    smaller than the classic swing -- the Voigt papers' -9.9 dB
+    sideband-power figure is this same factor in power terms for ONE
+    sideband plus the mirror image (what the FSK detector adds).
 
     Deliberately the same channel-noise-only scope _wake_up_radius_m()
     already uses for the forward leg (see wake-up-range-visualization.md's
@@ -698,7 +735,7 @@ def _decode_snr_db(distance_m, tx_power_send,
     if fwd_distance_m is None:
         fwd_distance_m = distance_m
     delta_gamma_mag = _reflection_swing_mag(
-        gamma0_mag, gamma0_phase_deg, gamma1_mag, gamma1_phase_deg)
+        gamma0_mag, gamma0_phase_deg, gamma1_mag, gamma1_phase_deg) * swing_scale
     signal = (float(tx_power_send)
               * _friis_amplitude_gain(fwd_distance_m, fwd_freq, fwd_g_reader_dbi, fwd_g_tag_dbi,
                                       fwd_path_loss_exp)
@@ -716,7 +753,8 @@ def _decode_range_m(tx_power_send,
                      fwd_freq, fwd_g_reader_dbi, fwd_g_tag_dbi,
                      gamma0_mag, gamma0_phase_deg, gamma1_mag, gamma1_phase_deg,
                      ret_freq, ret_g_reader_dbi, ret_g_tag_dbi, ret_noise_volt_c1,
-                     snr_threshold_db=6.0, fwd_path_loss_exp=2.0, ret_path_loss_exp=2.0):
+                     snr_threshold_db=6.0, fwd_path_loss_exp=2.0, ret_path_loss_exp=2.0,
+                     swing_scale=1.0):
     """Closed-form maximum SYMMETRIC round-trip distance (same d on both
     the forward and return leg -- see _decode_snr_db()'s docstring for
     why that's the right default) at which the backscattered signal's
@@ -724,7 +762,9 @@ def _decode_range_m(tx_power_send,
     snr_threshold_db. The range-via-SNR-threshold counterpart to
     _wake_up_radius_m() -- same inversion technique, same excluded-
     effects scope (see _decode_snr_db()'s docstring), just two Friis
-    hops instead of one.
+    hops instead of one. swing_scale is _decode_snr_db()'s own (2/pi
+    for square-wave-subcarrier tags), applied to the swing before the
+    budget is built.
 
     Each one-way hop is K/d (K = _friis_amplitude_gain(1.0, ...), the
     same K/d split _wake_up_radius_m() already uses for its one hop), so
@@ -748,7 +788,7 @@ def _decode_range_m(tx_power_send,
     case. Callers treat a non-finite/non-positive/zero range the same
     way _wake_up_radius_m()'s callers already do."""
     delta_gamma_mag = _reflection_swing_mag(
-        gamma0_mag, gamma0_phase_deg, gamma1_mag, gamma1_phase_deg)
+        gamma0_mag, gamma0_phase_deg, gamma1_mag, gamma1_phase_deg) * swing_scale
     if tx_power_send <= 0 or delta_gamma_mag <= 0:
         return 0.0
     if ret_noise_volt_c1 <= 0:
@@ -831,6 +871,70 @@ def _format_energy_joules(joules):
         if j >= scale:
             return f"{sign}{j / scale:.3g} {unit}"
     return f"{sign}{j / 1e-15:.3g} fJ"
+
+
+class _ValueTraceWidget(QtWidgets.QWidget):
+    """Live strip-chart of one analog receiver's decoded sensor value
+    (0..1; gaps where the value is -1 = nothing heard). The analog
+    counterpart of the Fragments table's live feed -- the analog
+    receivers output a continuous value, not packets, so poll_packets()
+    pushes decimated samples here instead of filling rows."""
+    TRACE_LEN = 1500   # points kept; poll decimation decides the time span
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(100)
+        self._values = []
+
+    def set_values(self, values):
+        self._values = list(values)[-self.TRACE_LEN:]
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        try:
+            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+            painter.fillRect(self.rect(), QtGui.QColor("#1e1e1e"))
+            w, h = self.width(), self.height()
+            if w < 10 or h < 10:
+                return
+            pad = 4
+            label_w = 26   # left margin for the 0 / 0.5 / 1 value labels
+            plot_w = w - label_w
+
+            def y_of(v):
+                return h - pad - max(0.0, min(1.0, v)) * (h - 2 * pad)
+            # 0 / 0.5 / 1 grid lines (value scale is fixed 0..1 -- the
+            # sensor reading is normalized, so no autoscale needed), each
+            # with its value label so the trace has an actual scale.
+            for frac, text in ((1.0, "1"), (0.5, "0.5"), (0.0, "0")):
+                y = pad + (1.0 - frac) * (h - 2 * pad)
+                painter.setPen(QtGui.QPen(QtGui.QColor("#3a3a3a"), 1))
+                painter.drawLine(label_w, int(y), w, int(y))
+                painter.setPen(QtGui.QColor("#888888"))
+                painter.drawText(0, int(y) - 6, label_w - 4, 12,
+                                 QtCore.Qt.AlignmentFlag.AlignRight, text)
+            values = self._values
+            if len(values) < 2:
+                painter.setPen(QtGui.QColor("#888888"))
+                painter.drawText(self.rect(), QtCore.Qt.AlignmentFlag.AlignCenter,
+                                 "waiting for readings…")
+                return
+            pen = QtGui.QPen(QtGui.QColor("#4fc3f7"), 1.5)
+            painter.setPen(pen)
+            step = plot_w / (len(values) - 1)
+            prev_x = prev_y = None
+            for i, v in enumerate(values):
+                x = label_w + i * step
+                if v < 0:            # "nothing heard" -- break the line
+                    prev_x = prev_y = None
+                    continue
+                y = y_of(v)
+                if prev_x is not None:
+                    painter.drawLine(int(prev_x), int(prev_y), int(x), int(y))
+                prev_x, prev_y = x, y
+        finally:
+            painter.end()
 
 
 class PortHandle(QtWidgets.QGraphicsEllipseItem):
@@ -1128,7 +1232,17 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         # between a tag node's "params" and its "payload" key.
         self.params = {p.name: p.default for p in nt.params}
         self.params.update(NODE_SEED_OVERRIDES.get(type_name, {}))
-        self.payload = [1, 0, 1, 1, 0] if type_name.startswith("tag_") else None
+        # Analog tags (tag_analog AM / tag_analog_fm) are tags structurally
+        # (carrier in, reflection out, harvesting gate, PIE wake) but carry
+        # NO bit payload: their second input is the sensor waveform the
+        # middleware's signal generator feeds. All the payload-derived
+        # attributes stay None, which also hides the payload / packets-per-
+        # wake / energy sections of the inspector (they key off
+        # `payload is not None` / these attrs being None). The generator's
+        # wave/frequency are the analog_sensor_* pair just below.
+        is_analog_tag = type_name in ANALOG_TAG_TYPES
+        self.payload = (None if is_analog_tag
+                        else [1, 0, 1, 1, 0] if type_name.startswith("tag_") else None)
 
         # Long-message tags (message_framer.py). "raw": self.payload is
         # the one frame sent, repeated forever. "text": frames
@@ -1136,14 +1250,14 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         # and loops the whole message; self.payload is irrelevant
         # (effective_fragment_bits() below is used instead). None/empty
         # for non-tag_* nodes, same as self.payload.
-        self.payload_mode = "raw" if type_name.startswith("tag_") else None
-        self.message_text = "" if type_name.startswith("tag_") else None
-        self.chunk_bytes = 4 if type_name.startswith("tag_") else None
+        self.payload_mode = None if is_analog_tag else ("raw" if type_name.startswith("tag_") else None)
+        self.message_text = (None if is_analog_tag or not type_name.startswith("tag_") else "")
+        self.chunk_bytes = (None if is_analog_tag or not type_name.startswith("tag_") else 4)
         # "file" mode: third payload_mode -- frames a file's raw bytes
         # via message_framer.build_fragments_from_bytes() (no UTF-8
         # round-trip). file_name is display-only, never transmitted.
-        self.file_bytes = b"" if type_name.startswith("tag_") else None
-        self.file_name = "" if type_name.startswith("tag_") else None
+        self.file_bytes = (None if is_analog_tag or not type_name.startswith("tag_") else b"")
+        self.file_name = (None if is_analog_tag or not type_name.startswith("tag_") else "")
 
         # Readable UI-facing replacement for the raw packet_bits param
         # (registry's "Number of Packet Bits") -- "how many times the
@@ -1157,7 +1271,11 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         # construction time) -- NodeInspector._update_packets_per_wake_
         # info() recomputes it again against the REAL wired preamble the
         # first time this tag's inspector panel is shown or edited.
-        self.packets_per_wake = 3 if type_name.startswith("tag_") else None
+        # None on tag_analog_fm: no payload cycle exists; its
+        # packet_bits (burst length) is seeded directly by
+        # NODE_SEED_OVERRIDES.
+        self.packets_per_wake = (None if is_analog_tag
+                                 else 3 if type_name.startswith("tag_") else None)
         # Tag Loss (dB) -- see _apply_tag_loss(). 0.0 for any tag (no
         # loss, identical to before this existed), None otherwise.
         self.tag_loss_db = 0.0 if type_name.startswith("tag_") else None
@@ -1207,13 +1325,29 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         # UNCHANGED, still illustrative/uncalibrated "units", not
         # joules -- this round's physical grounding only reaches the
         # switching figure, not this one.
-        self.energy_per_bit = 1.0 if type_name.startswith("tag_") else None
-        self.energy_switch_mode = "fet" if type_name.startswith("tag_") else None
-        self.energy_c_gate_fF = 15.0 if type_name.startswith("tag_") else None
-        self.energy_vdd = 3.0 if type_name.startswith("tag_") else None
-        self.energy_r_bias_ohm = 2000.0 if type_name.startswith("tag_") else None
-        self.energy_duty_cycle = 0.5 if type_name.startswith("tag_") else None
-        self.energy_static_rate = 0.0 if type_name.startswith("tag_") else None
+        self.energy_per_bit = (None if is_analog_tag
+                               else 1.0 if type_name.startswith("tag_") else None)
+        self.energy_switch_mode = (None if is_analog_tag
+                                   else "fet" if type_name.startswith("tag_") else None)
+        self.energy_c_gate_fF = (None if is_analog_tag
+                                 else 15.0 if type_name.startswith("tag_") else None)
+        self.energy_vdd = (None if is_analog_tag
+                           else 3.0 if type_name.startswith("tag_") else None)
+        self.energy_r_bias_ohm = (None if is_analog_tag
+                                  else 2000.0 if type_name.startswith("tag_") else None)
+        self.energy_duty_cycle = (None if is_analog_tag
+                                  else 0.5 if type_name.startswith("tag_") else None)
+        self.energy_static_rate = (None if is_analog_tag
+                                   else 0.0 if type_name.startswith("tag_") else None)
+
+        # Sensor source for the analog tags (AM/FM): what the middleware's
+        # signal generator plays into Signal_In. UI-only settings -- the
+        # GNU Radio block never sees them; scene_to_topology() passes them
+        # as the node's "sensor_mode"/"sensor_hz" keys and TopologyMiddleware
+        # builds an analog.sig_source_f (mapped to 0..1, what the tag's
+        # auto-normalizer expects). None for every other node type.
+        self.analog_sensor_mode = "sine" if is_analog_tag else None
+        self.analog_sensor_hz = 1.0 if is_analog_tag else None
 
         # Which output ports get a live "View signal" window --
         # ticked BEFORE Start, not opened while running (tapping an
@@ -1227,9 +1361,14 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         # receiver (not a separate node, not shared/global). bit_rate/
         # samp_rate seeded here are overwritten by scene_to_topology()'s
         # derivation every Validate/Start regardless of what's set.
+        # None where there IS no packet decoder: rx_analog/rx_analog_fm's
+        # Data_Out is the float sensor value, not a bitstream, so scene_to_
+        # topology() builds no decoder for it and every UI section keyed
+        # on decoder_params stays hidden.
         self.decoder_params = (
             {p.name: p.default for p in registry.NODE_TYPES["packet_hex_decoder"].params}
-            if type_name.startswith("rx_") else None
+            if type_name.startswith("rx_") and type_name not in ("rx_analog", "rx_analog_fm")
+            else None
         )
         if self.decoder_params is not None:
             self.decoder_params.update(DECODER_DEFAULTS_BY_RX.get(type_name, {}))
@@ -2542,6 +2681,45 @@ class NodeInspector(QtWidgets.QWidget):
         # "Consumed (switching)" is now derived from a real FET/CMOS or
         # BJT switch-device formula (_switch_energy_per_bit_joules()),
         # in real joules -- "Consumed (staying active)" (energy_
+        # Sensor source -- analog tags (AM/FM) only. The middleware plays
+        # this wave into the tag's Signal_In port (its "sensor"): which
+        # wave and how fast it varies. UI-only -- never a registry Param,
+        # the GNU Radio tag block never sees it (TopologyMiddleware builds
+        # an analog.sig_source_f from it, mapped to 0..1). Hidden for every
+        # other node type, same gating as the Energy group.
+        self.sensor_group = QtWidgets.QGroupBox("Sensor source")
+        sensor_layout = QtWidgets.QVBoxLayout(self.sensor_group)
+        self.scroll_layout.addWidget(self.sensor_group)
+
+        self.sensor_mode_label = QtWidgets.QLabel("Wave")
+        self.sensor_mode_combo = NoScrollComboBox()
+        for _label, _key in (("Sine", "sine"), ("Square", "square"),
+                             ("Triangle", "triangle"), ("Constant (mid)", "constant")):
+            self.sensor_mode_combo.addItem(_label, _key)
+        self.sensor_mode_combo.setToolTip(
+            "What the built-in signal generator plays into this tag's sensor "
+            "input. The tag's auto-normalizer maps whatever arrives to 0..1, "
+            "so the whole wave is always visible. 'Constant' holds the mid "
+            "value (a static reading)."
+        )
+        self.sensor_mode_combo.currentIndexChanged.connect(self._on_sensor_mode_changed)
+        sensor_layout.addWidget(self.sensor_mode_label)
+        sensor_layout.addWidget(self.sensor_mode_combo)
+
+        self.sensor_hz_label = QtWidgets.QLabel("Frequency (Hz)")
+        self.sensor_hz_spin = NoScrollDoubleSpinBox()
+        self.sensor_hz_spin.setRange(0.001, 1e6)
+        self.sensor_hz_spin.setDecimals(3)
+        self.sensor_hz_spin.setSingleStep(0.5)
+        self.sensor_hz_spin.setToolTip(
+            "How fast the sensor wave varies. Default 1 Hz = one full "
+            "0..1..0 sweep per second. (An uploaded/recorded sensor trace "
+            "is future work -- today the generator is the sensor.)"
+        )
+        self.sensor_hz_spin.valueChanged.connect(self._on_sensor_hz_changed)
+        sensor_layout.addWidget(self.sensor_hz_label)
+        sensor_layout.addWidget(self.sensor_hz_spin)
+
         # static_rate) is UNCHANGED, still illustrative/uncalibrated
         # "units". Grouped in one QGroupBox so show_node()/show_edge()
         # toggle one widget's visibility instead of every child
@@ -2762,6 +2940,7 @@ class NodeInspector(QtWidgets.QWidget):
             self.tag_loss_label.setVisible(False)
             self.tag_loss_spin.setVisible(False)
             self.energy_group.setVisible(False)
+            self.sensor_group.setVisible(False)
             self.ports_label.setText("")
             return
 
@@ -2911,6 +3090,23 @@ class NodeInspector(QtWidgets.QWidget):
 
             self._update_energy_mode_visibility(node_item.energy_switch_mode)
             self._update_energy_info_label()
+
+        # Sensor source -- analog tags only (AM/FM). Seeded from the node,
+        # written straight back to it by the two handlers.
+        show_sensor = node_item.analog_sensor_mode is not None
+        self.sensor_group.setVisible(show_sensor)
+        if show_sensor:
+            self._updating_sensor_combo = True
+            idx = self.sensor_mode_combo.findData(node_item.analog_sensor_mode)
+            if idx >= 0:
+                self.sensor_mode_combo.setCurrentIndex(idx)
+            self._updating_sensor_combo = False
+            self.sensor_hz_spin.blockSignals(True)
+            self.sensor_hz_spin.setValue(float(node_item.analog_sensor_hz or 1.0))
+            self.sensor_hz_spin.blockSignals(False)
+            is_const = node_item.analog_sensor_mode == "constant"
+            self.sensor_hz_label.setEnabled(not is_const)
+            self.sensor_hz_spin.setEnabled(not is_const)
 
         # Recompute decoder config before building the params form, so
         # the panel never shows a stale placement-time default.
@@ -3174,6 +3370,7 @@ class NodeInspector(QtWidgets.QWidget):
         self.tag_loss_label.setVisible(False)
         self.tag_loss_spin.setVisible(False)
         self.energy_group.setVisible(False)
+        self.sensor_group.setVisible(False)
 
         ch_nt = registry.NODE_TYPES["channel"]
         # channel has no "enable_gated" row -- always the generic rule,
@@ -3905,6 +4102,23 @@ class NodeInspector(QtWidgets.QWidget):
             widget.setValue(packet_bits)
             widget.blockSignals(False)
 
+    def _on_sensor_mode_changed(self, _idx):
+        node = self.current_node
+        if node is None or node.analog_sensor_mode is None:
+            return
+        node.analog_sensor_mode = self.sensor_mode_combo.currentData()
+        # Constant has no meaningful frequency -- dim the field, don't hide
+        # it (keeps the layout from jumping).
+        is_const = node.analog_sensor_mode == "constant"
+        self.sensor_hz_label.setEnabled(not is_const)
+        self.sensor_hz_spin.setEnabled(not is_const)
+
+    def _on_sensor_hz_changed(self, value):
+        node = self.current_node
+        if node is None or node.analog_sensor_hz is None:
+            return
+        node.analog_sensor_hz = float(value)
+
     def _update_energy_mode_visibility(self, mode):
         """Shows only the fields the active switch_mode actually uses:
         FET mode needs C_gate, BJT mode needs R_bias + duty_cycle; Vdd
@@ -4317,6 +4531,7 @@ class CanvasWindow(QtWidgets.QMainWindow):
                  energy_r_bias_ohm=None, energy_duty_cycle=None,
                  decode_snr_threshold_db=None,
                  ring_fade_margin_db=None,
+                 analog_sensor_mode=None, analog_sensor_hz=None,
                  add_to_scene=True, icon_type_name=None):
         """add_to_scene=False registers the NodeItem in self.nodes
         without scene().addItem() -- used only for a reader's hidden rx
@@ -4433,6 +4648,10 @@ class CanvasWindow(QtWidgets.QMainWindow):
             item.decode_snr_threshold_db = decode_snr_threshold_db
         if ring_fade_margin_db is not None:
             item.ring_fade_margin_db = float(ring_fade_margin_db)
+        if analog_sensor_mode is not None and item.analog_sensor_mode is not None:
+            item.analog_sensor_mode = analog_sensor_mode
+        if analog_sensor_hz is not None and item.analog_sensor_hz is not None:
+            item.analog_sensor_hz = float(analog_sensor_hz)
         if add_to_scene:
             self.view.scene().addItem(item)
         self.nodes[node_id] = item
@@ -4789,6 +5008,15 @@ class CanvasWindow(QtWidgets.QMainWindow):
                 if ring_drawn_for_tag:
                     tag.set_identity_highlight(color)
                 continue
+            if tag.type_name in ANALOG_TAG_TYPES:
+                # No packet decode exists for the analog tags (their
+                # receivers read a sensor value, not bits), so there is
+                # no decode ring to draw -- the wake-up ring above is the
+                # only ring they get. Their gammas also use the
+                # custom_g0_* names the formula below doesn't read.
+                if ring_drawn_for_tag:
+                    tag.set_identity_highlight(color)
+                continue
             receiver = ret_edge.to_node
             if not receiver.show_decode_range:
                 if ring_drawn_for_tag:
@@ -4831,7 +5059,11 @@ class CanvasWindow(QtWidgets.QMainWindow):
                 float(ret_noise_volt_c1),
                 snr_threshold_db=snr_threshold_db,
                 fwd_path_loss_exp=float(edge.channel_params.get("path_loss_exp", 2.0)),
-                ret_path_loss_exp=float(ret_edge.channel_params.get("path_loss_exp", 2.0)))
+                ret_path_loss_exp=float(ret_edge.channel_params.get("path_loss_exp", 2.0)),
+                # Square-wave subcarrier tags put only the fundamental's
+                # 2/pi of the swing into each tone (the Voigt sideband
+                # factor); the classic tags use the whole swing.
+                swing_scale=(2.0 / math.pi if tag.type_name == "tag_fsk" else 1.0))
             if not (decode_radius_m > 0) or decode_radius_m == float("inf"):
                 if ring_drawn_for_tag:
                     tag.set_identity_highlight(color)
@@ -5113,6 +5345,8 @@ class CanvasWindow(QtWidgets.QMainWindow):
             "decode_snr_threshold_db": (
                 node.decode_snr_threshold_db if node.type_name.startswith("rx_") else None),
             "ring_fade_margin_db": node.ring_fade_margin_db,
+            "analog_sensor_mode": node.analog_sensor_mode,
+            "analog_sensor_hz": node.analog_sensor_hz,
             "forward_from": fwd_edge.from_node if fwd_edge is not None else None,
             "forward_channel_params": dict(fwd_edge.channel_params) if fwd_edge is not None else None,
             "return_to": ret_edge.to_node if ret_edge is not None else None,
@@ -5149,7 +5383,9 @@ class CanvasWindow(QtWidgets.QMainWindow):
                                   energy_duty_cycle=clip.get("energy_duty_cycle"),
                                   energy_static_rate=clip.get("energy_static_rate"),
                                   decode_snr_threshold_db=clip.get("decode_snr_threshold_db"),
-                                  ring_fade_margin_db=clip.get("ring_fade_margin_db"))
+                                  ring_fade_margin_db=clip.get("ring_fade_margin_db"),
+                                  analog_sensor_mode=clip.get("analog_sensor_mode"),
+                                  analog_sensor_hz=clip.get("analog_sensor_hz"))
 
         # Recreate the same wiring the original tag had, to the SAME
         # sender/receiver (not a copy of them) -- only if that node is
@@ -5287,7 +5523,20 @@ class CanvasWindow(QtWidgets.QMainWindow):
             candidate = f"{new_type_name}{m.group(1)}"
             if candidate not in self.nodes or candidate == node_id:
                 node_id = candidate
-        payload = list(node_item.payload) if node_item.payload is not None else None
+        # ANALOG special case (both directions), decided BEFORE the
+        # snapshots below: an analog tag has NO payload concept at all --
+        # switching a bit tag to Analog AM/FM must drop its payload/
+        # packets state instead of carrying it into a node whose
+        # NodeItem rejects it (a stale payload makes the inspector treat
+        # the analog tag as a bit tag and crash on its None energy
+        # fields), and switching an analog tag back to bits leaves every
+        # snapshot None here, so add_node()'s fresh-tag defaults (a raw
+        # [1,0,1,1,0] payload, Packets to Send 3, energy defaults)
+        # apply -- exactly what a tag converted back from analog should
+        # start with.
+        new_is_analog = new_type_name in ANALOG_TAG_TYPES
+        payload = None if new_is_analog else (
+            list(node_item.payload) if node_item.payload is not None else None)
         # payload_mode/message_text/chunk_bytes: carried over exactly as-
         # is, same reasoning as payload/decoder_params right below -- a
         # modulation switch changes HOW bits get on the air, not WHAT
@@ -5298,11 +5547,11 @@ class CanvasWindow(QtWidgets.QMainWindow):
         # exactly that: both tags got reset to raw mode, so neither one
         # was transmitting a framed message any more at all. None for a
         # non-tag node (rx_*), matching NodeItem.__init__'s own default.
-        payload_mode = node_item.payload_mode
-        message_text = node_item.message_text
-        chunk_bytes = node_item.chunk_bytes
-        file_bytes = node_item.file_bytes
-        file_name = node_item.file_name
+        payload_mode = None if new_is_analog else node_item.payload_mode
+        message_text = None if new_is_analog else node_item.message_text
+        chunk_bytes = None if new_is_analog else node_item.chunk_bytes
+        file_bytes = None if new_is_analog else node_item.file_bytes
+        file_name = None if new_is_analog else node_item.file_name
         # packets_per_wake: same reasoning -- a modulation switch
         # shouldn't silently reset how many wake-burst repeats this tag
         # is configured for back to the fresh-tag default. add_node()
@@ -5403,6 +5652,8 @@ class CanvasWindow(QtWidgets.QMainWindow):
                                   file_name=file_name, order_seq=order_seq,
                                   packets_per_wake=packets_per_wake,
                                   tag_loss_db=tag_loss_db,
+                                  analog_sensor_mode=node_item.analog_sensor_mode,
+                                  analog_sensor_hz=node_item.analog_sensor_hz,
                                   add_to_scene=reader_partner is None)
         if reader_partner is not None:
             new_item.reader_partner = reader_partner
@@ -5566,14 +5817,16 @@ class CanvasWindow(QtWidgets.QMainWindow):
                         self.status.showMessage(
                             f"Auto-set {rx_item.node_id}'s payload length to "
                             f"{payload_len} bits to match its tag(s).", 5000)
-                if rx_item.decoder_params.get("payload_len_bits") != rx_item.params["payload_len"]:
+                if (rx_item.decoder_params is not None
+                        and rx_item.decoder_params.get("payload_len_bits") != rx_item.params["payload_len"]):
                     rx_item.decoder_params["payload_len_bits"] = rx_item.params["payload_len"]
                     changed = True
             else:
                 # OOK/BPSK: no rx-level payload_len of their own --
                 # derive the decoder's payload_len_bits directly, same
-                # as before.
-                if rx_item.decoder_params.get("payload_len_bits") != payload_len:
+                # as before. (Skipped for rx_analog_fm: no decoder.)
+                if (rx_item.decoder_params is not None
+                        and rx_item.decoder_params.get("payload_len_bits") != payload_len):
                     rx_item.decoder_params["payload_len_bits"] = payload_len
                     changed = True
                     if notify:
@@ -5632,11 +5885,39 @@ class CanvasWindow(QtWidgets.QMainWindow):
                     changed = True
             decoder_samp_rate = (bit_rate if rx_item.type_name in RX_ALREADY_AT_BIT_RATE
                                   else SAMP_RATE)
-            if (rx_item.decoder_params.get("bit_rate") != decoder_bit_rate
+            if rx_item.decoder_params is not None and (
+                    rx_item.decoder_params.get("bit_rate") != decoder_bit_rate
                     or rx_item.decoder_params.get("samp_rate") != decoder_samp_rate):
                 rx_item.decoder_params["bit_rate"] = decoder_bit_rate
                 rx_item.decoder_params["samp_rate"] = decoder_samp_rate
                 changed = True
+
+        # FSK / analog-FM receivers must listen at the SAME tones their
+        # tag transmits (sc_f0/sc_f1), and rx_fsk's detector window is one
+        # bit in samples -- copy both from the upstream tag(s) here, the
+        # same place bit_rate gets synced, so a tag edit at Start can
+        # never leave the receiver hunting the wrong frequency. Only
+        # applies when exactly one distinct value is in use (several
+        # differently-tuned tags upstream = a real conflict, leave the
+        # receiver as the user set it rather than guessing).
+        if rx_item.type_name in ("rx_fsk", "rx_analog_fm"):
+            for tone_param in ("sc_f0", "sc_f1"):
+                vals = {t.params.get(tone_param) for t in upstream_tags
+                        if t.params.get(tone_param) is not None}
+                if len(vals) == 1:
+                    val = vals.pop()
+                    if rx_item.params.get(tone_param) != val:
+                        rx_item.params[tone_param] = val
+                        changed = True
+                        if notify:
+                            self.status.showMessage(
+                                f"Auto-set {rx_item.node_id}'s {tone_param} to "
+                                f"{val:g} Hz to match its tag(s).", 5000)
+            if rx_item.type_name == "rx_fsk" and bit_rate is not None:
+                win = max(1, int(round(SAMP_RATE / float(bit_rate))))
+                if rx_item.params.get("fsk_win") != win:
+                    rx_item.params["fsk_win"] = win
+                    changed = True
 
         if notify and changed and self.inspector.current_node is rx_item:
             self.inspector.show_node(rx_item)
@@ -5671,6 +5952,11 @@ class CanvasWindow(QtWidgets.QMainWindow):
             n = {"id": node_id, "type": item.type_name, "params": params}
             if item.payload is not None:
                 n["payload"] = list(item.payload)
+            if item.analog_sensor_mode is not None:
+                # Analog tags: the middleware's signal-generator settings
+                # (never block params -- see NodeItem.analog_sensor_mode).
+                n["sensor_mode"] = item.analog_sensor_mode
+                n["sensor_hz"] = item.analog_sensor_hz
             nodes.append(n)
             node_dicts[node_id] = n
 
@@ -5741,12 +6027,16 @@ class CanvasWindow(QtWidgets.QMainWindow):
             # Derives/corrects payload_len_bits, bit_rate and samp_rate
             # (and, for FM0/Miller, the receiver's own bit_rate param)
             # from these tags -- see _sync_decoder_params' docstring.
-            # Snapshotting decoder_params AFTER this call (not before)
+            # Runs for rx_analog_fm too: no decoder/payload derives apply,
+            # but its sc_f0/sc_f1 tone sync (match the upstream tag) lives
+            # in the same method. Snapshotting decoder_params AFTER this
+            # call (not before)
             # is what makes sure what actually gets built here is never
             # a stale value the inspector just hadn't refreshed yet.
             self._sync_decoder_params(rx, upstream_tags)
             # The sync can also change the RECEIVER's own params (FM0/
-            # Miller: payload_len, bit_rate), but this receiver's node dict
+            # Miller: payload_len, bit_rate; FSK/analog-FM: sc_f0/sc_f1,
+            # fsk_win), but this receiver's node dict
             # was copied from rx.params at the top of this function, BEFORE
             # the sync -- so the block was built with the stale values and
             # only the next Start caught up. Measured (2026-11-16): a freshly
@@ -5754,6 +6044,9 @@ class CanvasWindow(QtWidgets.QMainWindow):
             # 80, and the first Start decoded nothing. Refresh the copy.
             if rx.node_id in node_dicts:
                 node_dicts[rx.node_id]["params"] = dict(rx.params)
+
+            if rx.decoder_params is None:
+                continue  # rx_analog_fm: float sensor out, no packet decoder
 
             decoder_id = f"decoder_{rx.node_id}"
             params = dict(rx.decoder_params)
@@ -5828,6 +6121,9 @@ class CanvasWindow(QtWidgets.QMainWindow):
                 n["energy_r_bias_ohm"] = item.energy_r_bias_ohm
                 n["energy_duty_cycle"] = item.energy_duty_cycle
                 n["energy_static_rate"] = item.energy_static_rate
+            if item.analog_sensor_mode is not None:
+                n["analog_sensor_mode"] = item.analog_sensor_mode
+                n["analog_sensor_hz"] = item.analog_sensor_hz
             if item.type_name.startswith("rx_"):
                 # decode_snr_threshold_db is receiver-owned (standalone
                 # rx_* node, or a reader's hidden rx half -- which gets
@@ -5934,6 +6230,8 @@ class CanvasWindow(QtWidgets.QMainWindow):
                 energy_static_rate=n.get("energy_static_rate"),
                 decode_snr_threshold_db=n.get("decode_snr_threshold_db"),
                 ring_fade_margin_db=n.get("ring_fade_margin_db"),  # older layouts: 0
+                analog_sensor_mode=n.get("analog_sensor_mode"),
+                analog_sensor_hz=n.get("analog_sensor_hz"),
                 icon_type_name=icon_type_name,
             )
 
@@ -6208,28 +6506,38 @@ class CanvasWindow(QtWidgets.QMainWindow):
         self.inspector.show_node(None)
 
     def _rebuild_decoder_docks(self):
-        """(Re)builds one QDockWidget per receiver on the canvas, each
-        holding that receiver's decoded-packet table, replacing whatever
-        the previous run left behind. Called from on_start() only -- not
-        kept in sync incrementally, since the decoder_id naming
-        (f"decoder_{rx.node_id}") is only meaningful for an actual run.
+        """(Re)builds the ONE "Decoder output" dock: a tabbed panel with
+        one tab PER RECEIVER on the canvas (previously one dock per
+        receiver, tabified by Qt -- same idea, but explicit tabs, and
+        analog receivers get to be ordinary tabs too). Called from
+        on_start() only -- not kept in sync incrementally, since the
+        decoder_id naming (f"decoder_{rx.node_id}") is only meaningful
+        for an actual run.
 
-        Docks rather than a plain QTabWidget: Qt tabifies docks in the
-        same area into an ordinary-looking tab bar (tabifyDockWidget()
-        below), but each tab can also be dragged off into its own
-        floating window and back -- a free "pop one out" feature with no
-        custom detachable-tab code needed.
+        Two tab shapes:
+        - Byte receivers (decoder_params not None): the Fragments table
+          + Reassembled messages splitter, exactly as before (same
+          buttons: Capture point / BER plot / Export CSV).
+        - Analog receivers (rx_analog / rx_analog_fm): a Sensor reading
+          panel -- live value trace, latest/min/max, % of time heard,
+          CSV export. No packets exist to decode; the receiver's
+          Data_Out float stream IS the decoded result. The middleware
+          taps it via AnalogReadingsSink; poll_packets() feeds the
+          panels (_poll_analog_panels).
 
-        Each dock's widget holds TWO tables: the per-fragment log, and a
-        "Reassembled messages" table fed by pkt["message"] in
-        poll_packets() -- stays empty for a raw-bits receiver with no
-        text-mode tag feeding it."""
+        Kept as a dock (not a plain widget) so it can still be floated/
+        moved like any panel."""
         for dock in self.decoder_docks.values():
             self.removeDockWidget(dock)
             dock.deleteLater()
         self.decoder_docks = {}
         self.decoder_tables = {}
         self.message_tables = {}
+        # Analog-receiver panels, keyed by the rx NODE id (not
+        # decoder_id -- analog receivers have no decoder): the QLabel +
+        # trace widget plus the polling bookkeeping (last consumed
+        # absolute sample index, running stats).
+        self.analog_panels = {}
         # Cumulative bit-error-rate bookkeeping, per decoder_id --
         # {"errors": int, "bits": int} -- reset here (a fresh Start),
         # accumulated across polls in poll_packets()/_compute_packet_
@@ -6241,9 +6549,23 @@ class CanvasWindow(QtWidgets.QMainWindow):
         self.decoder_ber_labels = {}
         self.decoder_preambles = {}
 
+        tab_widget = QtWidgets.QTabWidget()
+        dock = QtWidgets.QDockWidget("Decoder output", self)
+        dock.setObjectName("decoder_dock_panel")
+        dock.setWidget(tab_widget)
+        dock.setFeatures(
+            QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetMovable
+            | QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetFloatable
+        )
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.BottomDockWidgetArea, dock)
+        self.decoder_docks["panel"] = dock
+        self.decoder_tabs = tab_widget
+
         receivers = [n for n in self.nodes.values() if n.type_name.startswith("rx_")]
-        prev_dock = None
         for rx in receivers:
+            if rx.decoder_params is None:
+                self._build_analog_tab(rx, tab_widget)
+                continue
             decoder_id = f"decoder_{rx.node_id}"
             self.decoder_ber_stats[decoder_id] = {"errors": 0, "bits": 0}
 
@@ -6426,28 +6748,73 @@ class CanvasWindow(QtWidgets.QMainWindow):
             container_layout.setContentsMargins(2, 2, 2, 2)
             container_layout.addWidget(splitter)
 
-            dock = QtWidgets.QDockWidget(rx.node_id, self)
-            dock.setObjectName(f"decoder_dock_{decoder_id}")
-            dock.setWidget(container)
-            dock.setFeatures(
-                QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetMovable
-                | QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetFloatable
-            )
-            self.addDockWidget(QtCore.Qt.DockWidgetArea.BottomDockWidgetArea, dock)
-            if prev_dock is not None:
-                self.tabifyDockWidget(prev_dock, dock)
-            prev_dock = dock
-
-            self.decoder_docks[decoder_id] = dock
+            tab_widget.addTab(container, rx.node_id)
             self.decoder_tables[decoder_id] = table
             self.message_tables[decoder_id] = message_table
 
         if receivers:
-            # Tabified docks default to showing the LAST one added as the
-            # active tab -- raise() the first receiver's instead, so the
-            # active tab on a fresh Start is predictable rather than
-            # whatever order dict iteration happened to produce.
-            self.decoder_docks[f"decoder_{receivers[0].node_id}"].raise_()
+            # QTabWidget defaults to the LAST-added tab being current --
+            # start on the first receiver's tab instead, so a fresh
+            # Start is predictable rather than dict-order-dependent.
+            tab_widget.setCurrentIndex(0)
+
+    def _build_analog_tab(self, rx, tab_widget):
+        """One Sensor-reading tab for an analog receiver (rx_analog /
+        rx_analog_fm). No Fragments/Reassembled tables -- there are no
+        packets; the receiver's decoded output is the recovered sensor
+        value (0..1, or -1 = nothing heard), which the middleware taps
+        via an AnalogReadingsSink on Data_Out. This tab shows the live
+        value trace + running stats, and exports the tap window to CSV.
+        Polling itself happens in _poll_analog_panels() (called from
+        poll_packets()); here only the widgets + bookkeeping dict."""
+        stats_label = QtWidgets.QLabel("Latest: --   Min: --   Max: --   Heard: --")
+        stats_label.setStyleSheet("font-weight: 600;")
+        stats_label.setToolTip(
+            "Latest / min / max of the decoded sensor value this run (0..1, "
+            "over samples where the receiver heard the tag). 'Heard' is the "
+            "fraction of samples where the tone was detected at all -- drop "
+            "below 100% means the link was out of range or below the "
+            "receiver's SNR threshold for stretches."
+        )
+
+        hint_label = QtWidgets.QLabel(
+            "Decoded value 0..1 (gaps = nothing heard). Compare this trace "
+            "against the tag's Sensor source settings. Window: the last "
+            "~5 s of tapped samples (see Export CSV).")
+        hint_label.setStyleSheet("color: #666666; font-style: italic;")
+        hint_label.setWordWrap(True)
+
+        trace = _ValueTraceWidget()
+
+        export_button = QtWidgets.QPushButton("Export CSV...")
+        export_button.setToolTip(
+            "Export the receiver's decoded value stream (the tapped "
+            "window -- the last ~5 s at 2 MHz, decimated so the file "
+            "stays a sane size; the value only changes every receiver "
+            "FFT, so nothing is lost) as sample index / time / value."
+        )
+        export_button.clicked.connect(
+            lambda _checked=False, rid=rx.node_id: self._export_analog_csv(rid))
+
+        button_row = QtWidgets.QHBoxLayout()
+        button_row.addStretch(1)
+        button_row.addWidget(export_button)
+
+        container = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(container)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.addWidget(stats_label)
+        layout.addWidget(trace)
+        layout.addWidget(hint_label)
+        layout.addLayout(button_row)
+
+        tab_widget.addTab(container, rx.node_id)
+        self.analog_panels[rx.node_id] = {
+            "stats": stats_label, "trace": trace,
+            "cursor": None, "heard": 0, "total": 0,
+            "min": None, "max": None, "latest": None,
+            "trace_values": [],
+        }
 
     def _best_match_packet_ber(self, rx_item, tag_items, pkt):
         """(n_wrong, n_bits) against the closest fragment any upstream tag
@@ -6685,6 +7052,92 @@ class CanvasWindow(QtWidgets.QMainWindow):
                 message_table.setUpdatesEnabled(True)
             message_table.scrollToBottom()
 
+        self._poll_analog_panels()
+
+    def _poll_analog_panels(self):
+        """Analog-receiver half of poll_packets(): pulls each analog
+        receiver's new decoded-value samples from the middleware's
+        AnalogReadingsSink (see _build_analog_tab), updates the tab's
+        stats label and trace widget. Cheap enough per tick: read_analog
+        returns a view-copy of the ~5 s ring buffer; we only DIFF against
+        the last consumed index and decimate the new stretch to a few
+        hundred points for the trace."""
+        if self.mw is None or not getattr(self, "analog_panels", None):
+            return
+        for rx_id, panel in self.analog_panels.items():
+            data = self.mw.read_analog(rx_id)
+            if data is None:
+                continue
+            values, first_abs = data
+            end_abs = first_abs + len(values)
+            cursor = panel["cursor"]
+            if cursor is None or cursor < first_abs:
+                # First poll, or the ring wrapped since the last poll --
+                # take the window as-is and restart the running stats.
+                new = values
+                panel["heard"] = 0
+                panel["total"] = 0
+                panel["min"] = panel["max"] = panel["latest"] = None
+            elif cursor >= end_abs:
+                continue
+            else:
+                new = values[cursor - first_abs:]
+            panel["cursor"] = end_abs
+
+            valid = new[new >= 0.0]
+            panel["total"] += len(new)
+            panel["heard"] += int(len(valid))
+            if len(valid):
+                vmin, vmax, vlast = float(valid.min()), float(valid.max()), float(valid[-1])
+                panel["min"] = vmin if panel["min"] is None else min(panel["min"], vmin)
+                panel["max"] = vmax if panel["max"] is None else max(panel["max"], vmax)
+                panel["latest"] = vlast
+
+            def _fmt(v):
+                return "--" if v is None else f"{v:.3f}"
+            heard_pct = (100.0 * panel["heard"] / panel["total"]) if panel["total"] else 0.0
+            panel["stats"].setText(
+                f"Latest: {_fmt(panel['latest'])}   Min: {_fmt(panel['min'])}   "
+                f"Max: {_fmt(panel['max'])}   Heard: {heard_pct:.0f}%")
+
+            stride = max(1, len(new) // 300)
+            panel["trace_values"] = (panel["trace_values"] + list(new[::stride]))[
+                -_ValueTraceWidget.TRACE_LEN:]
+            panel["trace"].set_values(panel["trace_values"])
+
+    def _export_analog_csv(self, rx_node_id):
+        """Sensor-reading tab's Export CSV: the receiver's decoded value
+        stream from the middleware's AnalogReadingsSink (a ring window,
+        not the whole run -- the tooltip says so), decimated to at most
+        ~200k rows so the file stays a sane size. The value only changes
+        every receiver FFT, so decimation loses nothing meaningful."""
+        if self.mw is None:
+            return
+        data = self.mw.read_analog(rx_node_id)
+        if data is None or len(data[0]) == 0:
+            QtWidgets.QMessageBox.information(
+                self, "Export CSV", "No readings to export yet.")
+            return
+        values, first_abs = data
+        path, _selected = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export sensor readings", f"{rx_node_id}_readings.csv", "CSV (*.csv)")
+        if not path:
+            return
+        stride = max(1, len(values) // 200_000)
+        try:
+            with open(path, "w", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["sample", "time_s", "value"])
+                for i in range(0, len(values), stride):
+                    abs_i = first_abs + i
+                    writer.writerow([abs_i, f"{abs_i / SAMP_RATE:.6f}",
+                                     f"{float(values[i]):.6g}"])
+        except OSError as e:
+            QtWidgets.QMessageBox.warning(self, "Export CSV", f"Couldn't write file:\n{e}")
+            return
+        self.status.showMessage(
+            f"Exported {len(range(0, len(values), stride))} reading(s) to {path}", 6000)
+
     def _export_table_csv(self, table, default_stem):
         """Exports a user-chosen contiguous row range (1-indexed,
         inclusive, against this table's CURRENTLY DISPLAYED rows -- see
@@ -6832,7 +7285,8 @@ class CanvasWindow(QtWidgets.QMainWindow):
             lp["ret_noise_volt_c1"],
             fwd_distance_m=lp["fwd_distance_m"],
             fwd_path_loss_exp=lp["fwd_path_loss_exp"],
-            ret_path_loss_exp=lp["ret_path_loss_exp"])
+            ret_path_loss_exp=lp["ret_path_loss_exp"],
+            swing_scale=(2.0 / math.pi if tag.type_name == "tag_fsk" else 1.0))
 
     def _resolve_decision_snr_for_tag(self, tag, rx):
         """The BER plot's SNR for tag's current link to rx: E = a^2 /

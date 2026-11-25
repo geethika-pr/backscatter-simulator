@@ -148,6 +148,9 @@ CURVE_FOR_RX_TYPE = {
     "rx_ook": "ook_envelope",
     "rx_fm0": None,
     "rx_miller": None,
+    "rx_fsk": None,        # no closed-form curve for the energy detector
+    "rx_analog": None,     # reads a sensor value, not bits -- BER plot n/a
+    "rx_analog_fm": None,  # reads a sensor value, not bits -- BER plot n/a
 }
 
 # which receivers decide on the envelope |x| vs on the real part

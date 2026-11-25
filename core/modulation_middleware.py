@@ -13,8 +13,12 @@ Gotchas carried over from debugging each modulation:
 - FM0/Miller's rx already decimates to one sample/bit internally; see
   RX_ALREADY_AT_BIT_RATE -- building their decoder at full SAMP_RATE
   double-decimates and yields garbage/nothing.
-- Analog tag type is unsupported (continuous Signal_In, not a bitstream)
-  -- raises NotImplementedError rather than building something wrong.
+- Analog tag types (tag_analog / tag_analog_fm) carry no bit payload --
+  their Signal_In float port is fed from the middleware's built-in
+  signal generator (a UI-selectable wave + frequency, node keys
+  "sensor_mode"/"sensor_hz"). The fixed payload-based
+  BackscatterMiddleware/build_fixed_topology still raise for
+  "Analog AM"/"Analog FM", same reason as ever.
 - SI sign bug in rx_* blocks: fixed directly in the Tier-1 blocks
   (2026-10-22), not here.
 - Known, not-yet-fixed: every tag's internal PIE-decoder timing pinned
@@ -30,7 +34,8 @@ from collections import defaultdict
 sys.path.insert(0, "blocks")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # so "import registry" works when run standalone
 
-from gnuradio import gr, blocks
+import numpy as np
+from gnuradio import gr, blocks, analog
 
 import registry
 import message_framer
@@ -41,6 +46,47 @@ from packet_hex_decoder import packet_hex_decoder
 SAMP_RATE = 2e6
 PREAMBLE = "10101011"
 PREAMBLE_BITS = [int(b) for b in PREAMBLE]
+
+
+class AnalogReadingsSink(gr.sync_block):
+    """Ring-buffer sink for an analog receiver's Data_Out float stream
+    (the recovered sensor value: 0..1, or -1 = nothing heard -- see
+    harmonic_peak_tracker / rx_analog). The TopologyMiddleware attaches
+    one in place of the plain null sink on rx_analog/rx_analog_fm's
+    output so the UI can poll the decoded value live (read_analog()).
+
+    Keeps only the last `capacity` samples (default 10M = 5 s at 2 MHz --
+    the value only changes every receiver FFT, so nothing is lost by not
+    keeping the whole run; the UI decimates for display and exports this
+    window to CSV)."""
+    def __init__(self, capacity=10_000_000):
+        gr.sync_block.__init__(self, name="Analog Readings Sink",
+                               in_sig=[np.float32], out_sig=None)
+        self.buf = np.zeros(capacity, np.float32)
+        self.capacity = capacity
+        self.total = 0
+
+    def work(self, input_items, output_items):
+        x = input_items[0]
+        n = len(x)
+        w0 = self.total % self.capacity
+        k = min(n, self.capacity - w0)
+        self.buf[w0:w0 + k] = x[:k]
+        if n > k:
+            self.buf[:n - k] = x[k:]
+        self.total += n
+        return n
+
+    def snapshot(self):
+        """(values oldest-first as float32, first_absolute_sample_index).
+        Indices are in samples since flowgraph start (divide by SAMP_RATE
+        for seconds); useful for timestamps and for callers tracking how
+        far they've already consumed."""
+        if self.total <= self.capacity:
+            return self.buf[:self.total].copy(), 0
+        start = self.total % self.capacity
+        values = np.concatenate([self.buf[start:], self.buf[:start]])
+        return values, self.total - self.capacity
 
 # Burst-timing overrides, applied to every modulation -- tag_pie_decoder/
 # harvesting_gate are shared sub-blocks inside every tag_* hier-block, so
@@ -59,7 +105,8 @@ DEFAULT_TAG_OVERRIDES = {
 # 2026-11-16: 40 dB for every modulation (was OOK 100 = effectively no
 # leak, others 25). Real readers: ~17 dB plain circulator (Wang 2020),
 # >30 dB with a good antenna (Ryu 2026), more with active cancellation.
-SI_ISOLATION_DEFAULTS = {"OOK": 30.0, "BPSK": 30.0, "FM0": 30.0, "Miller": 30.0}  # 2026-11-16: 30 dB (tested at realistic levels, all four decode)
+SI_ISOLATION_DEFAULTS = {"OOK": 30.0, "BPSK": 30.0, "FM0": 30.0, "Miller": 30.0,
+                         "FSK": 30.0, "Analog FM": 30.0}  # 2026-11-25: FSK/analog FM join the same 30 dB default
 
 # rx_fm0/rx_miller already decimate Data_Out to one sample/bit internally,
 # unlike rx_ook/rx_bpsk (full sample rate). Building their decoder at
@@ -267,11 +314,11 @@ class BackscatterMiddleware:
                 f"unknown modulation {modulation!r}, expected one of "
                 f"{list(registry.MODULATION_MAP)}"
             )
-        if modulation == "Analog":
+        if modulation in ("Analog AM", "Analog FM"):
             raise NotImplementedError(
-                "Analog needs a different payload source (Signal_In is a "
-                "float waveform, not a bitstream) -- not built yet, see "
-                "module docstring."
+                "Analog tags need a different payload source (Signal_In is "
+                "a float waveform, not a bitstream) -- use the canvas UI, "
+                "which feeds it from a signal generator."
             )
 
         payload_lens = {len(spec["payload"]) for spec in tag_specs}
@@ -408,6 +455,9 @@ class TopologyMiddleware:
         reference arrives at full speed.
       - a constant-zero complex source wired into any channel's
         Interference_In that's left unconnected.
+      - a null sink on any node's output port nothing consumes (today:
+        rx_analog_fm's Data_Out, the float sensor value -- GNU Radio
+        refuses to start a hier block with a loose output port).
       - fan-in: multiple edges into the same (node, port) are summed via
         a sized blocks.add_cc() instead of requiring an explicit adder
         node. Complex ports only -- fanning into byte/float raises
@@ -416,9 +466,11 @@ class TopologyMiddleware:
         keyed by node id); get_packets() tags each drained packet with
         its decoder id so multi-receiver topologies stay attributable.
 
-    Not handled: tag_analog (raises NotImplementedError, different
-    payload shape); an unwired required port (raises via gnuradio's own
-    hier_block2 check) other than a channel's Interference_In.
+    Analog tags (tag_analog/tag_analog_fm) get their Signal_In float port
+    fed from the built-in signal generator (node keys "sensor_mode"/
+    "sensor_hz"); they carry no payload. An unwired required port (raises
+    via gnuradio's own hier_block2 check) other than a channel's
+    Interference_In is not special-cased.
     """
 
     def __init__(self, nodes, edges):
@@ -455,13 +507,6 @@ class TopologyMiddleware:
         # pass 1: instantiate every real node from the spec
         for n in nodes:
             type_name = n["type"]
-            if type_name == "tag_analog":
-                raise NotImplementedError(
-                    "tag_analog needs a different payload source "
-                    "(Signal_In is a float waveform, not a bitstream) -- "
-                    "not built yet, see BackscatterMiddleware's docstring "
-                    "for the same limitation."
-                )
             params = dict(n.get("params", {}))
             runtime_overrides = None
             if type_name == "packet_hex_decoder":
@@ -479,7 +524,28 @@ class TopologyMiddleware:
                 self._throttled_out[n["id"]] = throttle
                 self._blocks.append(throttle)
 
-            if type_name.startswith("tag_"):  # tag_analog already raised above
+            if type_name in ("tag_analog", "tag_analog_fm"):
+                # No bit payload on analog tags -- their second input is a
+                # continuous sensor waveform (Signal_In, float), fed from
+                # the built-in signal generator. The wave and frequency
+                # are UI settings on the tag (NodeItem.analog_sensor_mode/
+                # analog_sensor_hz), passed through the node spec by
+                # scene_to_topology(); output is mapped to 0..1, what the
+                # tag's auto-normalizer expects. A real recorded/uploaded
+                # sensor trace is future work.
+                _waves = {"sine": analog.GR_SIN_WAVE,
+                          "square": analog.GR_SQR_WAVE,
+                          "triangle": analog.GR_TRI_WAVE,
+                          "constant": analog.GR_CONST_WAVE}
+                mode = str(n.get("sensor_mode", "sine"))
+                hz = float(n.get("sensor_hz", 1.0) or 1.0)
+                sensor = analog.sig_source_f(
+                    SAMP_RATE, _waves.get(mode, analog.GR_SIN_WAVE),
+                    0.0 if mode == "constant" else hz, 0.5, 0.5)
+                sig_idx = _port_index(type_name, "Signal_In", "in")
+                self.tb.connect((sensor, 0), (block, sig_idx))
+                self._blocks.append(sensor)
+            elif type_name.startswith("tag_"):
                 frame_bits = plan["tag_frame_bits"].get(n["id"])
                 if frame_bits is None:
                     raise ValueError(f"tag node {n['id']!r} needs a 'payload' entry")
@@ -518,6 +584,35 @@ class TopologyMiddleware:
                 slot = fanin_slot[(to_id, to_idx)]
                 fanin_slot[(to_id, to_idx)] += 1
                 self.tb.connect((from_block, from_port), (adder, slot))
+
+        # pass 5: a null sink on every node output port nothing consumes.
+        # GNU Radio refuses to start a flowgraph with an unconnected hier
+        # output ("insufficient connected output ports") -- today this is
+        # what rx_analog/rx_analog_fm's Data_Out hits: its float sensor
+        # value has no packet decoder downstream (unlike the byte
+        # receivers), and a signal probe is optional. Analog receivers
+        # get an AnalogReadingsSink instead of a bare null sink so the
+        # UI can poll the decoded value live (read_analog()).
+        _dtype_size = {"complex": gr.sizeof_gr_complex,
+                       "byte": gr.sizeof_char,
+                       "float": gr.sizeof_float}
+        connected_out = set()
+        for (from_ref, to_ref) in plan["connects"]:
+            connected_out.add((from_ref[0], from_ref[2]))
+        self.analog_sinks = {}
+        for n in nodes:
+            out_ports = [p for p in registry.NODE_TYPES[n["type"]].ports
+                         if p.direction == "out"]
+            for out_idx, p in enumerate(out_ports):
+                if (n["id"], out_idx) in connected_out:
+                    continue
+                if n["type"] in ("rx_analog", "rx_analog_fm"):
+                    sink = AnalogReadingsSink()
+                    self.analog_sinks[n["id"]] = sink
+                else:
+                    sink = blocks.null_sink(_dtype_size[p.dtype])
+                self.tb.connect((self.nodes[n["id"]], out_idx), (sink, 0))
+                self._blocks.append(sink)
 
     def start(self):
         self.tb.start()
@@ -601,6 +696,18 @@ class TopologyMiddleware:
         self.ret_channel already relies on for set_distance()."""
         return self.nodes[node_id]
 
+    def read_analog(self, rx_node_id):
+        """The analog receiver's decoded value stream so far:
+        (float32 numpy array oldest-first, first_absolute_sample_index),
+        or None if that receiver isn't analog / wasn't built this run.
+        Values are 0..1 (the recovered sensor value) or -1 = nothing
+        heard; indices are in samples since start (SAMP_RATE/s = seconds).
+        Only the last ~5 s window is kept (see AnalogReadingsSink)."""
+        sink = self.analog_sinks.get(rx_node_id)
+        if sink is None:
+            return None
+        return sink.snapshot()
+
 
 def build_fixed_topology(modulation, tag_specs, sender_params=None,
                           fwd_channel_params=None, ret_channel_params=None,
@@ -646,11 +753,11 @@ def build_fixed_topology(modulation, tag_specs, sender_params=None,
             f"unknown modulation {modulation!r}, expected one of "
             f"{list(registry.MODULATION_MAP)}"
         )
-    if modulation == "Analog":
+    if modulation in ("Analog AM", "Analog FM"):
         raise NotImplementedError(
-            "Analog needs a different payload source (Signal_In is a "
-            "float waveform, not a bitstream) -- not built yet, see "
-            "module docstring."
+            "Analog tags need a different payload source (Signal_In is "
+            "a float waveform, not a bitstream) -- use the canvas UI, "
+            "which feeds it from a signal generator."
         )
 
     payload_lens = {len(spec["payload"]) for spec in tag_specs}
@@ -741,7 +848,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--modulation", default="OOK",
-        choices=[m for m in registry.MODULATION_MAP if m != "Analog"],
+        choices=[m for m in registry.MODULATION_MAP
+                 if m not in ("Analog AM", "Analog FM")],
     )
     args = parser.parse_args()
 

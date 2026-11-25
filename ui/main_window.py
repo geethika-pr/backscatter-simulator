@@ -40,11 +40,12 @@ from PyQt6 import QtWidgets, QtCore
 from core.modulation_middleware import BackscatterMiddleware, SI_ISOLATION_DEFAULTS
 import core.registry as registry
 
-# Analog needs a different payload-source shape (Signal_In/float, not
-# Data_In/byte) that BackscatterMiddleware doesn't build yet -- see its
-# module docstring. Left out of the dropdown rather than offered and
-# made to raise NotImplementedError on Start.
-MODULATIONS = [m for m in registry.MODULATION_MAP if m != "Analog"]
+# Analog AM/FM and FSK aren't wired into this legacy UI (the canvas is
+# where they live -- the analog pair needs the signal-generator path and
+# FSK's rx had naming quirks this UI never learned). Left out of the
+# dropdown rather than offered and made to raise/misbehave on Start.
+MODULATIONS = [m for m in registry.MODULATION_MAP
+               if m not in ("Analog AM", "Analog FM", "FSK")]
 
 # SI_ISOLATION_DEFAULTS now lives in core.modulation_middleware (see its
 # own comment there for why: OOK's envelope detector needs the leakage
