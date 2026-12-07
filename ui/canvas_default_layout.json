@@ -3,12 +3,12 @@
     {
       "id": "sender1",
       "type": "sender",
-      "x": 0.0,
-      "y": 300.0,
+      "x": -681.4379064067664,
+      "y": -113.9733464142474,
       "params": {
-        "warmup_us": 10000.0,
+        "warmup_us": 50000.0,
         "tari": 12.5,
-        "tx_power_send": 1.0,
+        "tx_power_send": 0.6309573444801932,
         "enable_gated": 1,
         "command_bits": [
           0,
@@ -20,22 +20,47 @@
         "phase_noise_std_send": 0,
         "samp_rate_send": 2000000.0
       },
-      "order_seq": 0,
+      "order_seq": 10,
       "ring_fade_margin_db": 0.0
     },
     {
-      "id": "tag_ook1",
-      "type": "tag_ook",
-      "x": 1200.0,
-      "y": -600.0,
+      "id": "rx_fsk1",
+      "type": "rx_fsk",
+      "x": 9244.450178087156,
+      "y": 17611.53656704532,
+      "params": {
+        "si_enable": 0,
+        "sc_f0": 50000.0,
+        "sc_f1": 100000.0,
+        "fsk_win": 800,
+        "si_isolation_db": 30.0,
+        "leak_phase_deg": 180.0,
+        "samp_rate": 2000000.0
+      },
+      "order_seq": 12,
+      "decoder_params": {
+        "payload_len_bits": 88,
+        "bit_rate": 2500.0,
+        "preamble": "10101011",
+        "samp_rate": 2000000.0,
+        "accept_inverted": 0
+      },
+      "decode_snr_threshold_db": 6.0,
+      "ring_fade_margin_db": 0.0
+    },
+    {
+      "id": "tag_fsk1",
+      "type": "tag_fsk",
+      "x": -526.8586287358047,
+      "y": 66.88298836147715,
       "params": {
         "slot_id": 0,
-        "packet_bits": 1152,
-        "bit_rate": 10000.0,
+        "packet_bits": 1440,
+        "bit_rate": 2500.0,
         "enable_gated": 1,
         "pie_bits": "0,1,0,1",
         "tari": 12.5,
-        "p_th": 3.16e-05,
+        "p_th": 3.1622776601683795e-05,
         "alpha": 0.01,
         "as_real": 0.05,
         "as_imag": 0.0,
@@ -43,9 +68,12 @@
         "gamma0_phase_deg": 180.0,
         "gamma1_mag": 0.9,
         "gamma1_phase_deg": 180.0,
+        "sc_f0": 50000.0,
+        "sc_f1": 100000.0,
+        "sc_duty": 0.5,
         "samp_rate": 2000000.0
       },
-      "order_seq": 5,
+      "order_seq": 11,
       "payload": [
         1,
         0,
@@ -55,11 +83,11 @@
       ],
       "tag_loss_db": 0.0,
       "payload_mode": "text",
-      "message_text": "Hello",
+      "message_text": "Hello - Backscatter",
       "chunk_bytes": 4,
       "file_name": "",
       "file_bytes_hex": "",
-      "packets_per_wake": 6,
+      "packets_per_wake": 3,
       "energy_per_bit": 1.3500000000000003e-13,
       "energy_switch_mode": "fet",
       "energy_c_gate_fF": 15.0,
@@ -67,121 +95,23 @@
       "energy_r_bias_ohm": 2000.0,
       "energy_duty_cycle": 0.5,
       "energy_static_rate": 0.0
-    },
-    {
-      "id": "rx_ook1",
-      "type": "rx_ook",
-      "x": 2797.5200209869513,
-      "y": -488.0042893900618,
-      "params": {
-        "si_enable": 0,
-        "dc_len": 500,
-        "si_isolation_db": 30.0,
-        "leak_phase_deg": 180.0,
-        "enable_avg": 1,
-        "avg_len": 100,
-        "samp_rate": 2000000.0
-      },
-      "order_seq": 6,
-      "avg_len_auto": true,
-      "decoder_params": {
-        "payload_len_bits": 88,
-        "bit_rate": 10000.0,
-        "preamble": "10101011",
-        "samp_rate": 2000000.0,
-        "accept_inverted": 1
-      },
-      "decode_snr_threshold_db": 6.0,
-      "ring_fade_margin_db": 0.0
-    },
-    {
-      "id": "tag_bpsk2",
-      "type": "tag_bpsk",
-      "x": 1327.9469072979982,
-      "y": 178.75402130318287,
-      "params": {
-        "slot_id": 0,
-        "packet_bits": 1152,
-        "bit_rate": 10000.0,
-        "enable_gated": 1,
-        "pie_bits": "0,1,0,1",
-        "tari": 12.5,
-        "p_th": 3.16e-05,
-        "alpha": 0.01,
-        "as_real": 0.0,
-        "as_imag": 0.0,
-        "gamma0_mag": 0.8,
-        "gamma0_phase_deg": 0.0,
-        "gamma1_mag": 0.8,
-        "gamma1_phase_deg": 180.0,
-        "samp_rate": 2000000.0
-      },
-      "order_seq": 8,
-      "payload": [
-        1,
-        0,
-        1,
-        1,
-        0
-      ],
-      "tag_loss_db": 0.0,
-      "payload_mode": "text",
-      "message_text": "Hello",
-      "chunk_bytes": 4,
-      "file_name": "",
-      "file_bytes_hex": "",
-      "packets_per_wake": 6,
-      "energy_per_bit": 1.3500000000000003e-13,
-      "energy_switch_mode": "fet",
-      "energy_c_gate_fF": 15.0,
-      "energy_vdd": 3.0,
-      "energy_r_bias_ohm": 2000.0,
-      "energy_duty_cycle": 0.5,
-      "energy_static_rate": 0.0
-    },
-    {
-      "id": "rx_bpsk3",
-      "type": "rx_bpsk",
-      "x": 2837.520020986951,
-      "y": -64.55577357079062,
-      "params": {
-        "si_enable": 0,
-        "dc_len": 500,
-        "si_isolation_db": 30.0,
-        "leak_phase_deg": 180.0,
-        "loop_bandwidth": 0.002,
-        "enable_avg": 1,
-        "avg_len": 100,
-        "samp_rate": 2000000.0
-      },
-      "order_seq": 9,
-      "avg_len_auto": true,
-      "decoder_params": {
-        "payload_len_bits": 88,
-        "bit_rate": 10000.0,
-        "preamble": "10101011",
-        "samp_rate": 2000000.0,
-        "accept_inverted": 1
-      },
-      "decode_snr_threshold_db": 6.0,
-      "ring_fade_margin_db": 0.0
     }
   ],
   "edges": [
     {
       "from": "sender1",
       "from_port": "Carrier_Out",
-      "to": "tag_ook1",
+      "to": "tag_fsk1",
       "to_port": "Carrier_In",
       "channel_params": {
-        "distance": 3.0,
+        "distance": 1.0,
         "fading_type_c1": 0,
-        "fade_seed": 3212999,
+        "fade_seed": 9757522,
         "rician_k": 10.0,
         "doppler_hz": 1.0,
-        "noise_volt_c1": 2e-07,
-        "freq": 915000000.0,
-        "g_reader_dbi": 6.0,
+        "noise_volt_c1": 3.169567463043487e-07,
+        "freq": 2400000000.0,
+        "g_reader_dbi": 8.0,
         "g_tag_dbi": 2.0,
         "path_loss_exp": 2.0,
         "model_phase": 0,
@@ -190,68 +120,27 @@
       }
     },
     {
-      "from": "tag_ook1",
+      "from": "tag_fsk1",
       "from_port": "out",
-      "to": "rx_ook1",
+      "to": "rx_fsk1",
       "to_port": "Antenna_In",
       "channel_params": {
-        "distance": 2.86,
+        "distance": 100.0,
         "fading_type_c1": 0,
-        "fade_seed": 6118847,
+        "fade_seed": 3959500,
         "rician_k": 10.0,
         "doppler_hz": 1.0,
-        "noise_volt_c1": 2e-07,
-        "freq": 915000000.0,
-        "g_reader_dbi": 6.0,
+        "noise_volt_c1": 2.243881923782766e-06,
+        "freq": 2400000000.0,
+        "g_reader_dbi": 2.0,
         "g_tag_dbi": 2.0,
-        "path_loss_exp": 2.0,
-        "model_phase": 0,
-        "samp_rate_c1": 2000000.0,
-        "pol_loss_db": 0.0
-      }
-    },
-    {
-      "from": "sender1",
-      "from_port": "Carrier_Out",
-      "to": "tag_bpsk2",
-      "to_port": "Carrier_In",
-      "channel_params": {
-        "distance": 2.37,
-        "fading_type_c1": 0,
-        "fade_seed": 3677942,
-        "rician_k": 10.0,
-        "doppler_hz": 1.0,
-        "noise_volt_c1": 2e-07,
-        "freq": 915000000.0,
-        "g_reader_dbi": 6.0,
-        "g_tag_dbi": 2.0,
-        "path_loss_exp": 2.0,
-        "model_phase": 0,
-        "samp_rate_c1": 2000000.0,
-        "pol_loss_db": 0.0
-      }
-    },
-    {
-      "from": "tag_bpsk2",
-      "from_port": "out",
-      "to": "rx_bpsk3",
-      "to_port": "Antenna_In",
-      "channel_params": {
-        "distance": 2.72,
-        "fading_type_c1": 0,
-        "fade_seed": 926214,
-        "rician_k": 10.0,
-        "doppler_hz": 1.0,
-        "noise_volt_c1": 2e-07,
-        "freq": 915000000.0,
-        "g_reader_dbi": 6.0,
-        "g_tag_dbi": 2.0,
-        "path_loss_exp": 2.0,
+        "path_loss_exp": 2.2,
         "model_phase": 0,
         "samp_rate_c1": 2000000.0,
         "pol_loss_db": 0.0
       }
     }
   ],
-  "same_fades_each_run": true
+  "same_fades_each_run": true,
+  "global_samp_rate": 2000000.0
 }

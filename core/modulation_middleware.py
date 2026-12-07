@@ -473,7 +473,13 @@ class TopologyMiddleware:
     Interference_In is not special-cased.
     """
 
-    def __init__(self, nodes, edges):
+    def __init__(self, nodes, edges, samp_rate=None):
+        # samp_rate: the one global simulation rate (the canvas toolbar's
+        # Sample rate box), used for the sender throttle and the analog
+        # tags' sensor generator; each block's own samp_rate param is
+        # already stamped with it by scene_to_topology(). Defaults to the
+        # module constant for non-canvas callers (tests, fixed topologies).
+        self.samp_rate = float(samp_rate) if samp_rate else SAMP_RATE
         plan = plan_topology(nodes, edges)
         node_types = plan["node_types"]
 
@@ -519,7 +525,7 @@ class TopologyMiddleware:
             self._blocks.append(block)
 
             if type_name == "sender":
-                throttle = blocks.throttle(gr.sizeof_gr_complex, SAMP_RATE, True)
+                throttle = blocks.throttle(gr.sizeof_gr_complex, self.samp_rate, True)
                 self.tb.connect((block, 0), (throttle, 0))
                 self._throttled_out[n["id"]] = throttle
                 self._blocks.append(throttle)
@@ -540,7 +546,7 @@ class TopologyMiddleware:
                 mode = str(n.get("sensor_mode", "sine"))
                 hz = float(n.get("sensor_hz", 1.0) or 1.0)
                 sensor = analog.sig_source_f(
-                    SAMP_RATE, _waves.get(mode, analog.GR_SIN_WAVE),
+                    self.samp_rate, _waves.get(mode, analog.GR_SIN_WAVE),
                     0.0 if mode == "constant" else hz, 0.5, 0.5)
                 sig_idx = _port_index(type_name, "Signal_In", "in")
                 self.tb.connect((sensor, 0), (block, sig_idx))

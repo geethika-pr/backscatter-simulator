@@ -1,0 +1,21 @@
+format: backscatter-node-config
+version: 1
+node_type: tag_fsk
+params:
+  slot_id: 0
+  packet_bits: 1152
+  bit_rate: 2500.0
+  enable_gated: 1
+  pie_bits: 0,1,0,1
+  tari: 12.5
+  p_th: 3.1622776601683795e-05
+  alpha: 0.01
+  as_real: 0.05
+  as_imag: 0.0
+  gamma0_mag: 0.1
+  gamma0_phase_deg: 180.0
+  gamma1_mag: 0.9
+  gamma1_phase_deg: 180.0
+  sc_f0: 50000.0
+  sc_f1: 100000.0
+  sc_duty: 0.5
