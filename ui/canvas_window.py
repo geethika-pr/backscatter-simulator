@@ -485,6 +485,7 @@ def _check_known_requirements(nodes, edges):
     rejects, so an unknown case shows a message instead of crashing.
     """
     node_types = {n["id"]: n["type"] for n in nodes}
+    params_by_id = {n["id"]: n.get("params", {}) for n in nodes}
     edge_targets = {(to_id, to_port) for (_from_id, _from_port, to_id, to_port) in edges}
     edge_sources = {(from_id, from_port) for (from_id, from_port, _to_id, _to_port) in edges}
 
@@ -540,6 +541,34 @@ def _check_known_requirements(nodes, edges):
                     f"'{node_id}' (channel box)'s output isn't linked to anything. "
                     "Link it onward, or delete it."
                 )
+
+    # FSK orthogonality (translation guide §3): the detector integrates
+    # exactly one bit, so each subcarrier tone must complete a whole
+    # number of cycles per bit. A mismatched rate doesn't crash anything
+    # -- it just silently degrades the link (tones leak into each other's
+    # detectors), which is exactly the failure mode a researcher can't
+    # see without reading the source. So this BLOCKS Start with an
+    # explanation instead of relying on a status-bar note that later
+    # messages overwrite.
+    for node_id, type_name in node_types.items():
+        if type_name != "tag_fsk":
+            continue
+        p = params_by_id.get(node_id, {})
+        br, f0, f1 = p.get("bit_rate"), p.get("sc_f0"), p.get("sc_f1")
+        if not br or not f0 or not f1:
+            continue
+        for tone in (float(f0), float(f1)):
+            ratio = tone / float(br)
+            if abs(ratio - round(ratio)) > 1e-6:
+                problems.append(
+                    f"tag '{node_id}': the {tone / 1e3:g} kHz tone is not a whole "
+                    f"multiple of the {float(br):g} bit/s rate — the FSK tones "
+                    "leak into each other's detectors and the link degrades "
+                    "silently. Use a bit rate that divides both tones "
+                    "(e.g. 2500 bit/s for the 50k/100k tones; 10k, 5k, 2.5k, "
+                    "2k, 1.25k all work)."
+                )
+                break
     return problems
 
 
@@ -3783,6 +3812,52 @@ class NodeInspector(QtWidgets.QWidget):
             self._insert_advanced_toggle_row()
         self._update_fading_field_states()
 
+        # "Max noise (from receiver spec)" helper -- translates a
+        # receiver's datasheet sensitivity into the MOST noise (over the
+        # sim's 2 MHz window) that receiver can tolerate. It's a
+        # capability bound, NOT a prediction of this channel's noise:
+        # real channels can be quieter (that's your link margin) or
+        # noisier (the link fails). Type any value you like -- the
+        # helper only suggests the limit. (Also: a data rate is not a
+        # noise bandwidth -- datasheet-to-sim-translation-guide.md §2.)
+        sens_box = QtWidgets.QGroupBox("Max noise (from receiver spec)")
+        sens_form = QtWidgets.QFormLayout(sens_box)
+        self.sens_dbm_spin = NoScrollDoubleSpinBox()
+        self.sens_dbm_spin.setRange(-150.0, 0.0)
+        self.sens_dbm_spin.setDecimals(1)
+        self.sens_dbm_spin.setSuffix(" dBm")
+        self.sens_dbm_spin.setToolTip(
+            "The receiving device's sensitivity (weakest signal it can still "
+            "decode), from its datasheet or a paper.")
+        sens_form.addRow("Sensitivity", self.sens_dbm_spin)
+        self.sens_bw_spin = NoScrollDoubleSpinBox()
+        self.sens_bw_spin.setRange(0.1, 10000.0)
+        self.sens_bw_spin.setDecimals(1)
+        self.sens_bw_spin.setSuffix(" kHz")
+        self.sens_bw_spin.setToolTip(
+            "The receiving device's actual listening bandwidth in kHz -- its "
+            "datasheet minimum filter or configured capture bandwidth, NOT a "
+            "data rate. (e.g. CC1310 ~2-4 kHz; CC2500 minimum ~14 kHz.)")
+        sens_form.addRow("Bandwidth", self.sens_bw_spin)
+        sens_apply = QtWidgets.QPushButton("Set Noise to this limit")
+        sens_apply.setToolTip(
+            "Fill the Noise field with the most noise this receiver tolerates: "
+            "noise = sensitivity + 10·log10(2 MHz / BW). The field updates "
+            "immediately and stays freely editable -- quieter gives margin, "
+            "noisier breaks the link.")
+        sens_apply.clicked.connect(self._on_sensitivity_to_noise)
+        sens_form.addRow(sens_apply)
+        # Prefill from what the Noise field currently implies (reverse of
+        # the forward conversion, at a 14 kHz reference bandwidth), so the
+        # two numbers always describe the CURRENT setting.
+        self._sens_edge = edge_item
+        cur_raw = edge_item.channel_params.get("noise_volt_c1")
+        if cur_raw:
+            cur_dbm = units.raw_to_dbm("noise_volt_c1", float(cur_raw))
+            self.sens_dbm_spin.setValue(cur_dbm - 10.0 * math.log10(
+                SAMP_RATE / (self.sens_bw_spin.value() * 1e3)))
+        self.params_form.addRow(sens_box)
+
         # Polarization loss: UI-only link setting (POL_LOSS_KEY), shown
         # with the other advanced antenna settings.
         pol_spin = NoScrollDoubleSpinBox()
@@ -3823,6 +3898,26 @@ class NodeInspector(QtWidgets.QWidget):
         # scene_to_topology() call, not whatever stale value this show_
         # edge() call happened to see.
         self._add_signal_checkboxes_for("channel", edge_item, "channel")
+
+    def _on_sensitivity_to_noise(self):
+        """Sensitivity (dBm) + bandwidth (kHz) -> channel noise_volt_c1
+        (dBm over the sim's 2 MHz window), written through the same
+        _on_channel_param_changed path a hand edit uses (reader-shadow
+        mirroring included). Rebuilds the panel afterwards so the Noise
+        field SHOWES the new value immediately, and re-fills these two
+        spins with what the new setting implies (reverse conversion)."""
+        sens_dbm = self.sens_dbm_spin.value()
+        bw_hz = self.sens_bw_spin.value() * 1e3
+        noise_dbm = sens_dbm + 10.0 * math.log10(SAMP_RATE / bw_hz)
+        self._on_channel_param_changed("noise_volt_c1",
+                                       units.dbm_to_raw("noise_volt_c1", noise_dbm))
+        if self.current_edge is not None:
+            self.show_edge(self.current_edge)  # Noise field now shows it
+        self.window.status.showMessage(
+            f"Max tolerable noise for this receiver: {noise_dbm:.1f} dBm "
+            f"(from {sens_dbm:g} dBm in {bw_hz / 1e3:g} kHz) -- the Noise "
+            "field is set to it and stays freely editable: quieter = margin, "
+            "noisier = link starts failing.", 10000)
 
     def refresh_after_run_state_change(self):
         """Called from CanvasWindow.on_start()/on_stop() -- re-shows
@@ -6482,6 +6577,21 @@ class CanvasWindow(QtWidgets.QMainWindow):
                 if rx_item.params.get("fsk_win") != win:
                     rx_item.params["fsk_win"] = win
                     changed = True
+            # Soft hint, all modulations: non-integer samples-per-bit means
+            # the tag's interpreter and the receiver's windows truncate
+            # differently and drift slightly against each other (FSK's
+            # stricter tone-orthogonality rule is a HARD Start block in
+            # _check_known_requirements). Decoding usually still works --
+            # this is advice, not an error -- but nice rates (2 MHz / an
+            # integer) are the well-trodden path.
+            if bit_rate:
+                sps = self.global_samp_rate / float(bit_rate)
+                if abs(sps - round(sps)) > 1e-6 and notify:
+                    self.status.showMessage(
+                        f"Note: {float(bit_rate):g} bit/s = {sps:.2f} samples/bit "
+                        f"(truncated to {int(sps)}). It usually still decodes, but "
+                        "rates that divide the sample rate exactly (e.g. 10000, "
+                        "5000, 2500, 2000) are the tested path.", 12000)
 
         if notify and changed and self.inspector.current_node is rx_item:
             self.inspector.show_node(rx_item)
