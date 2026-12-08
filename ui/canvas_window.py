@@ -74,16 +74,14 @@ from core.modulation_middleware import (
 from core.signal_probe import SignalProbe
 
 # Types excluded from the drag palette, and why:
-# - tag_analog/rx_analog: different payload shape (Signal_In/float, not
-#   Data_In/byte) that TopologyMiddleware's node loop doesn't support
-#   (raises NotImplementedError) -- same gap as main_window.py's
-#   modulation dropdown leaving "Analog" out.
 # - pie_decoder: not a standalone node -- every tag_* hier-block already
 #   builds its own internally, wired to that tag's own enable_gated.
 # - packet_hex_decoder: no longer user-wired. Its settings live as
 #   NodeItem.decoder_params on the rx_* it decodes for (see
 #   NodeInspector.show_node()); scene_to_topology() auto-creates and
-#   wires one per receiver, same as the Tx_Leakage auto-wire.
+#   wires one per receiver, same as the Tx_Leakage auto-wire. (Receivers
+#   with no decoder_params at all -- rx_analog/rx_analog_fm, whose
+#   Data_Out is a float sensor value, not a bitstream -- get no decoder.)
 # - channel: every sender->tag_* or tag_*->rx_* edge now implicitly IS a
 #   channel (see EdgeItem.channel_params/role) -- scene_to_topology()
 #   creates and wires one per edge automatically, with per-tag distance/
@@ -93,8 +91,7 @@ from core.signal_probe import SignalProbe
 #   layout with explicit channel boxes keeps working; only new
 #   placements lose it from the palette.
 PLACEABLE_NODE_TYPES = [t for t in registry.NODE_TYPES
-                         if t not in ("tag_analog", "rx_analog", "pie_decoder",
-                                      "packet_hex_decoder", "channel")]
+                         if t not in ("pie_decoder", "packet_hex_decoder", "channel")]
 
 # A combined "reader" (one sender + one rx_*, see CanvasWindow.
 # add_reader()) is a UI-only wrapper, not a real registry.NODE_TYPES
@@ -103,17 +100,29 @@ PLACEABLE_NODE_TYPES = [t for t in registry.NODE_TYPES
 # deliberately not a NODE_TYPES key, so it can't collide with a real one.
 READER_PLACEHOLDER_TYPE = "reader"
 
+# The modulation-mapped analog tags: tag_analog is the amplitude-mapped
+# (AM) one, tag_analog_fm the frequency-mapped (Voigt-style) one. Both
+# take a continuous sensor waveform on Signal_In, fed by the middleware's
+# built-in signal generator (NodeItem.analog_sensor_mode/analog_sensor_hz
+# -- the "Sensor source" inspector section), not bits.
+ANALOG_TAG_TYPES = ("tag_analog", "tag_analog_fm")
+
 # Ports always wired automatically, never by hand: tag_*'s Data_In (by
-# TopologyMiddleware, from that node's payload) and every sender's
+# TopologyMiddleware, from that node's payload; the analog tags' Signal_In
+# from the built-in signal generator) and every sender's
 # Tx_Leakage_Out -> every rx_*'s Tx_Leakage_In (by scene_to_topology()).
 # Rendered greyed-out and excluded from drag/snap handling, but still
 # visible rather than hidden outright.
 AUTO_WIRED_PORTS = {
     "tag_ook": {"Data_In"}, "tag_bpsk": {"Data_In"},
     "tag_fm0": {"Data_In"}, "tag_miller": {"Data_In"},
+    "tag_fsk": {"Data_In"}, "tag_analog": {"Signal_In"},
+    "tag_analog_fm": {"Signal_In"},
     "sender": {"Tx_Leakage_Out"},
     "rx_ook": {"Tx_Leakage_In"}, "rx_bpsk": {"Tx_Leakage_In"},
     "rx_fm0": {"Tx_Leakage_In"}, "rx_miller": {"Tx_Leakage_In"},
+    "rx_fsk": {"Tx_Leakage_In"}, "rx_analog": {"Tx_Leakage_In"},
+    "rx_analog_fm": {"Tx_Leakage_In"},
 }
 
 # Known-good starting values for a freshly-dropped node, layered on top
@@ -133,6 +142,13 @@ NODE_SEED_OVERRIDES = {
     "tag_bpsk": dict(DEFAULT_TAG_OVERRIDES),
     "tag_fm0": dict(DEFAULT_TAG_OVERRIDES),
     "tag_miller": dict(DEFAULT_TAG_OVERRIDES),
+    "tag_fsk": dict(DEFAULT_TAG_OVERRIDES),
+    # Analog tags: packet_bits IS the whole burst (a tone/waveform, no
+    # payload) -- the override gives a 1 s burst at 10 kbps, long enough
+    # for the receiver to track (an FFT is ~2 ms; the AM rx's envelope
+    # needs a few cycles of the sensor wave).
+    "tag_analog": dict(DEFAULT_TAG_OVERRIDES),
+    "tag_analog_fm": dict(DEFAULT_TAG_OVERRIDES),
     # A freshly-dropped STANDALONE rx_* seeds si_enable=0 (overriding the
     # registry's own default of 1) -- no co-located sender means nothing
     # to self-interference-cancel, and si_enable/si_isolation_db are
@@ -145,19 +161,26 @@ NODE_SEED_OVERRIDES = {
     "rx_bpsk": {"si_isolation_db": SI_ISOLATION_DEFAULTS["BPSK"], "si_enable": 0},
     "rx_fm0": {"si_isolation_db": SI_ISOLATION_DEFAULTS["FM0"], "si_enable": 0},
     "rx_miller": {"si_isolation_db": SI_ISOLATION_DEFAULTS["Miller"], "si_enable": 0},
+    "rx_fsk": {"si_isolation_db": SI_ISOLATION_DEFAULTS["FSK"], "si_enable": 0},
+    "rx_analog": {"si_isolation_db": 30.0, "si_enable": 0},
+    "rx_analog_fm": {"si_isolation_db": SI_ISOLATION_DEFAULTS["Analog FM"], "si_enable": 0},
 }
 
 # Canvas-to-physical scale (screen pixels per simulated meter), not a
 # physical constant -- just one number to retune if the canvas needs to
-# feel more/less zoomed-in relative to distance. Keeps a channel's
-# Distance (m) param in step with how far apart its two nodes are drawn:
+# feel more/less zoomed-in relative to distance. 200 (was 500): tighter,
+# so meter-scale setups fit on screen without panning; kilometer-scale
+# Voigt cards (LoRea) still belong typed into the edge's Distance field,
+# not dragged -- at 3 km the node lands 600k px out regardless, and
+# Ctrl+0 (fit all) is how you see it. Keeps a channel's Distance (m)
+# param in step with how far apart its two nodes are drawn:
 # EdgeItem.sync_distance_from_position() recomputes distance from
 # position on creation and every drag; CanvasWindow.
 # set_channel_edge_distance() is the inverse (typed distance moves the
 # node). Distance is live from the moment an edge is wired, not just
 # after the first drag -- more canvas distance always means more Friis
 # attenuation in the real channel block.
-PIXELS_PER_METER = 500
+PIXELS_PER_METER = 200
 
 # Shipped DEFAULT for NodeItem.decode_snr_threshold_db -- the SNR (dB)
 # a freshly-placed sender's decode-range ring starts at, before the user
@@ -398,17 +421,24 @@ PARAM_DECIMALS = {"distance": 2,
 # attenuation), 1 is LOS-present (Rician), 2 is no-LOS (Rayleigh).
 ENUM_PARAMS = {
     "fading_type_c1": ["Clear (no fading)", "Rician (LOS present)", "Rayleigh (no LOS)"],
+    # tag_analog_fm's gamma preset selector (from its .block.yml): which
+    # pair of reflection coefficients the switch swings between.
+    "analog_mode": ["Amplitude preset", "Phase preset", "Custom gammas"],
 }
 
-# Per-node modulation switcher (NodeInspector, any tag_*/rx_*). Analog
-# is left out, same reason as PLACEABLE_NODE_TYPES.
+# Per-node modulation switcher (NodeInspector, any tag_*/rx_*). The analog
+# entries work both ways: a bit tag switched to Analog AM/FM drops its
+# payload (it has none -- the signal generator feeds the sensor input),
+# and an analog tag switched back to bits gets a fresh default payload
+# (see _convert_node_modulation()'s analog cleanup).
 #
 # Scoped to ONE node only, never cascading to a connected rx/tag:
 # carries over params shared by name, reseeds new ones, and re-points
 # edges by matching old/new ports POSITIONALLY per direction (handles
 # tag_fm0/tag_miller's "Reflection_Out" vs tag_ook/tag_bpsk's "out" --
 # same slot, different name). See _convert_node_modulation().
-MODULATION_CHOICES = ["OOK", "BPSK", "FM0", "Miller"]
+MODULATION_CHOICES = ["OOK", "BPSK", "FM0", "Miller", "FSK",
+                      "Analog AM", "Analog FM"]
 
 # type_name -> modulation key, the reverse of registry.MODULATION_MAP,
 # so the inspector can preselect the right combo entry for whichever
@@ -455,6 +485,7 @@ def _check_known_requirements(nodes, edges):
     rejects, so an unknown case shows a message instead of crashing.
     """
     node_types = {n["id"]: n["type"] for n in nodes}
+    params_by_id = {n["id"]: n.get("params", {}) for n in nodes}
     edge_targets = {(to_id, to_port) for (_from_id, _from_port, to_id, to_port) in edges}
     edge_sources = {(from_id, from_port) for (from_id, from_port, _to_id, _to_port) in edges}
 
@@ -510,6 +541,34 @@ def _check_known_requirements(nodes, edges):
                     f"'{node_id}' (channel box)'s output isn't linked to anything. "
                     "Link it onward, or delete it."
                 )
+
+    # FSK orthogonality (translation guide §3): the detector integrates
+    # exactly one bit, so each subcarrier tone must complete a whole
+    # number of cycles per bit. A mismatched rate doesn't crash anything
+    # -- it just silently degrades the link (tones leak into each other's
+    # detectors), which is exactly the failure mode a researcher can't
+    # see without reading the source. So this BLOCKS Start with an
+    # explanation instead of relying on a status-bar note that later
+    # messages overwrite.
+    for node_id, type_name in node_types.items():
+        if type_name != "tag_fsk":
+            continue
+        p = params_by_id.get(node_id, {})
+        br, f0, f1 = p.get("bit_rate"), p.get("sc_f0"), p.get("sc_f1")
+        if not br or not f0 or not f1:
+            continue
+        for tone in (float(f0), float(f1)):
+            ratio = tone / float(br)
+            if abs(ratio - round(ratio)) > 1e-6:
+                problems.append(
+                    f"tag '{node_id}': the {tone / 1e3:g} kHz tone is not a whole "
+                    f"multiple of the {float(br):g} bit/s rate — the FSK tones "
+                    "leak into each other's detectors and the link degrades "
+                    "silently. Use a bit rate that divides both tones "
+                    "(e.g. 2500 bit/s for the 50k/100k tones; 10k, 5k, 2.5k, "
+                    "2k, 1.25k all work)."
+                )
+                break
     return problems
 
 
@@ -675,7 +734,8 @@ def _decode_snr_db(distance_m, tx_power_send,
                     fwd_freq, fwd_g_reader_dbi, fwd_g_tag_dbi,
                     gamma0_mag, gamma0_phase_deg, gamma1_mag, gamma1_phase_deg,
                     ret_freq, ret_g_reader_dbi, ret_g_tag_dbi, ret_noise_volt_c1,
-                    fwd_distance_m=None, fwd_path_loss_exp=2.0, ret_path_loss_exp=2.0):
+                    fwd_distance_m=None, fwd_path_loss_exp=2.0, ret_path_loss_exp=2.0,
+                    swing_scale=1.0):
     """SNR (dB) of the information-bearing backscattered signal arriving
     back at the receiver, `distance_m` meters out on the return leg --
     the return-leg, SNR-flavored counterpart to _harvested_power()'s
@@ -685,6 +745,16 @@ def _decode_snr_db(distance_m, tx_power_send,
     distance onto both legs), and it's the natural assumption for a
     standalone sender/rx pair too -- pass it explicitly only for a
     genuinely bistatic setup where the two legs differ.
+
+    swing_scale: fraction of the raw |Gamma1 - Gamma0| swing that
+    actually reaches the receiver as AC signal. 1.0 for the classic
+    same-frequency tags (the whole swing is information). 2/pi (~-3.9 dB)
+    for a 50%-duty square-wave subcarrier tag (tag_fsk/tag_analog_fm):
+    the fundamental of a 0..1 square wave has amplitude 2/pi of the full
+    swing, so the tone carrying the bits/sensor value is that much
+    smaller than the classic swing -- the Voigt papers' -9.9 dB
+    sideband-power figure is this same factor in power terms for ONE
+    sideband plus the mirror image (what the FSK detector adds).
 
     Deliberately the same channel-noise-only scope _wake_up_radius_m()
     already uses for the forward leg (see wake-up-range-visualization.md's
@@ -698,7 +768,7 @@ def _decode_snr_db(distance_m, tx_power_send,
     if fwd_distance_m is None:
         fwd_distance_m = distance_m
     delta_gamma_mag = _reflection_swing_mag(
-        gamma0_mag, gamma0_phase_deg, gamma1_mag, gamma1_phase_deg)
+        gamma0_mag, gamma0_phase_deg, gamma1_mag, gamma1_phase_deg) * swing_scale
     signal = (float(tx_power_send)
               * _friis_amplitude_gain(fwd_distance_m, fwd_freq, fwd_g_reader_dbi, fwd_g_tag_dbi,
                                       fwd_path_loss_exp)
@@ -716,7 +786,8 @@ def _decode_range_m(tx_power_send,
                      fwd_freq, fwd_g_reader_dbi, fwd_g_tag_dbi,
                      gamma0_mag, gamma0_phase_deg, gamma1_mag, gamma1_phase_deg,
                      ret_freq, ret_g_reader_dbi, ret_g_tag_dbi, ret_noise_volt_c1,
-                     snr_threshold_db=6.0, fwd_path_loss_exp=2.0, ret_path_loss_exp=2.0):
+                     snr_threshold_db=6.0, fwd_path_loss_exp=2.0, ret_path_loss_exp=2.0,
+                     swing_scale=1.0):
     """Closed-form maximum SYMMETRIC round-trip distance (same d on both
     the forward and return leg -- see _decode_snr_db()'s docstring for
     why that's the right default) at which the backscattered signal's
@@ -724,7 +795,9 @@ def _decode_range_m(tx_power_send,
     snr_threshold_db. The range-via-SNR-threshold counterpart to
     _wake_up_radius_m() -- same inversion technique, same excluded-
     effects scope (see _decode_snr_db()'s docstring), just two Friis
-    hops instead of one.
+    hops instead of one. swing_scale is _decode_snr_db()'s own (2/pi
+    for square-wave-subcarrier tags), applied to the swing before the
+    budget is built.
 
     Each one-way hop is K/d (K = _friis_amplitude_gain(1.0, ...), the
     same K/d split _wake_up_radius_m() already uses for its one hop), so
@@ -748,7 +821,7 @@ def _decode_range_m(tx_power_send,
     case. Callers treat a non-finite/non-positive/zero range the same
     way _wake_up_radius_m()'s callers already do."""
     delta_gamma_mag = _reflection_swing_mag(
-        gamma0_mag, gamma0_phase_deg, gamma1_mag, gamma1_phase_deg)
+        gamma0_mag, gamma0_phase_deg, gamma1_mag, gamma1_phase_deg) * swing_scale
     if tx_power_send <= 0 or delta_gamma_mag <= 0:
         return 0.0
     if ret_noise_volt_c1 <= 0:
@@ -831,6 +904,194 @@ def _format_energy_joules(joules):
         if j >= scale:
             return f"{sign}{j / scale:.3g} {unit}"
     return f"{sign}{j / 1e-15:.3g} fJ"
+
+
+class _ValueTraceWidget(QtWidgets.QWidget):
+    """Live strip-chart of one analog receiver's decoded sensor value
+    (0..1; gaps where the value is -1 = nothing heard). The analog
+    counterpart of the Fragments table's live feed -- the analog
+    receivers output a continuous value, not packets, so poll_packets()
+    pushes decimated samples here instead of filling rows."""
+    TRACE_LEN = 1500   # points kept; poll decimation decides the time span
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(100)
+        self._values = []
+
+    def set_values(self, values):
+        self._values = list(values)[-self.TRACE_LEN:]
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        try:
+            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+            painter.fillRect(self.rect(), QtGui.QColor("#1e1e1e"))
+            w, h = self.width(), self.height()
+            if w < 10 or h < 10:
+                return
+            pad = 4
+            label_w = 26   # left margin for the 0 / 0.5 / 1 value labels
+            plot_w = w - label_w
+
+            def y_of(v):
+                return h - pad - max(0.0, min(1.0, v)) * (h - 2 * pad)
+            # 0 / 0.5 / 1 grid lines (value scale is fixed 0..1 -- the
+            # sensor reading is normalized, so no autoscale needed), each
+            # with its value label so the trace has an actual scale.
+            for frac, text in ((1.0, "1"), (0.5, "0.5"), (0.0, "0")):
+                y = pad + (1.0 - frac) * (h - 2 * pad)
+                painter.setPen(QtGui.QPen(QtGui.QColor("#3a3a3a"), 1))
+                painter.drawLine(label_w, int(y), w, int(y))
+                painter.setPen(QtGui.QColor("#888888"))
+                painter.drawText(0, int(y) - 6, label_w - 4, 12,
+                                 QtCore.Qt.AlignmentFlag.AlignRight, text)
+            values = self._values
+            if len(values) < 2:
+                painter.setPen(QtGui.QColor("#888888"))
+                painter.drawText(self.rect(), QtCore.Qt.AlignmentFlag.AlignCenter,
+                                 "waiting for readings…")
+                return
+            pen = QtGui.QPen(QtGui.QColor("#4fc3f7"), 1.5)
+            painter.setPen(pen)
+            step = plot_w / (len(values) - 1)
+            prev_x = prev_y = None
+            for i, v in enumerate(values):
+                x = label_w + i * step
+                if v < 0:            # "nothing heard" -- break the line
+                    prev_x = prev_y = None
+                    continue
+                y = y_of(v)
+                if prev_x is not None:
+                    painter.drawLine(int(prev_x), int(prev_y), int(x), int(y))
+                prev_x, prev_y = x, y
+        finally:
+            painter.end()
+
+
+# --- per-node config export/import (YAML/JSON) --------------------------
+# A node config file is a small self-describing mapping:
+#   format: backscatter-node-config
+#   version: 1
+#   node_type: tag_fsk          (a registry.NODE_TYPES key, or "channel")
+#   params: {param_name: value, ...}
+# Most files will be app exports (possibly hand-edited), so parsing is
+# strict about STRUCTURE but forgiving about extras: unknown keys are
+# warnings, only a known key with an unusable value rejects the file.
+try:
+    import yaml as _yaml
+except ImportError:
+    _yaml = None
+
+CONFIG_FORMAT_KEY = "backscatter-node-config"
+# Sample rate is global now (the toolbar box, stamped onto every block at
+# Start) -- never exported into or imported from a per-node file.
+CONFIG_EXCLUDED_PARAMS = ("samp_rate", "samp_rate_c1", "samp_rate_send")
+# UI-side keys a channel config may carry beyond the registry channel
+# params (polarization loss lives on the edge, not in the registry).
+CONFIG_CHANNEL_EXTRA_PARAMS = ("pol_loss_db",)
+
+
+def _write_node_config(path, type_name, params):
+    data = {
+        "format": CONFIG_FORMAT_KEY,
+        "version": 1,
+        "node_type": type_name,
+        "params": {k: v for k, v in params.items()
+                   if k not in CONFIG_EXCLUDED_PARAMS},
+    }
+    if path.endswith((".yaml", ".yml")):
+        if _yaml is None:
+            raise ValueError("PyYAML is not installed -- save as .json instead.")
+        text = _yaml.safe_dump(data, sort_keys=False, default_flow_style=False)
+    else:
+        text = json.dumps(data, indent=2)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def _read_node_config(path):
+    """(type_name, raw_params). Raises ValueError with a readable message
+    on anything structurally wrong -- callers show it verbatim."""
+    is_yaml = path.endswith((".yaml", ".yml"))
+    try:
+        with open(path) as f:
+            text = f.read()
+    except OSError as e:
+        raise ValueError(f"Couldn't read file: {e}")
+    try:
+        if is_yaml:
+            if _yaml is None:
+                raise ValueError("PyYAML is not installed -- use a .json file instead.")
+            data = _yaml.safe_load(text)
+        else:
+            data = json.loads(text)
+    except ValueError:
+        raise
+    except Exception as e:
+        raise ValueError(
+            f"File doesn't parse as {'YAML' if is_yaml else 'JSON'}: {e}")
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"Top level must be a mapping, got {type(data).__name__} -- "
+            "is this a config exported from this app?")
+    type_name = data.get("node_type")
+    params = data.get("params")
+    if not isinstance(type_name, str) or not type_name:
+        raise ValueError("Missing 'node_type' (a string like 'tag_fsk').")
+    if type_name not in registry.NODE_TYPES:
+        raise ValueError(
+            f"Unknown node_type {type_name!r} -- not a block type this "
+            "simulator knows.")
+    if not isinstance(params, dict):
+        raise ValueError("Missing 'params' (a mapping of name: value).")
+    return type_name, params
+
+
+def _validate_config_params(type_name, raw_params):
+    """Coerce each file value to the registry-declared type (from the
+    default's Python type). Returns (clean, warnings, errors):
+    - unknown keys and global (sample-rate) keys -> warnings, skipped;
+    - a KNOWN key with an unusable value -> error; the caller rejects the
+      whole import in that case (a half-applied config is worse than none)."""
+    nt = registry.NODE_TYPES[type_name]
+    declared = {p.name: p.default for p in nt.params}
+    if type_name == "channel":
+        for extra in CONFIG_CHANNEL_EXTRA_PARAMS:
+            declared.setdefault(extra, 0.0)
+    clean, warnings, errors = {}, [], []
+    for key, value in raw_params.items():
+        if key in CONFIG_EXCLUDED_PARAMS:
+            warnings.append(f"'{key}': sample rate is a global toolbar "
+                            "setting now -- ignored")
+            continue
+        if key not in declared:
+            warnings.append(f"'{key}': not a parameter of {type_name} -- ignored")
+            continue
+        default = declared[key]
+        try:
+            if isinstance(default, int) and not isinstance(default, bool):
+                iv = int(value)
+                if key in BOOLEAN_INT_PARAMS and iv not in (0, 1):
+                    raise ValueError("must be 0 or 1")
+                if key in ENUM_PARAMS and not (0 <= iv < len(ENUM_PARAMS[key])):
+                    raise ValueError(f"must be 0..{len(ENUM_PARAMS[key]) - 1}")
+                clean[key] = iv
+            elif isinstance(default, float):
+                fv = float(value)
+                if not math.isfinite(fv):
+                    raise ValueError("must be a finite number")
+                clean[key] = fv
+            elif isinstance(default, tuple):     # sender command_bits
+                clean[key] = tuple(int(b) for b in value)
+            else:                                 # str (pie_bits, preamble)
+                if not isinstance(value, str):
+                    raise ValueError("must be a string")
+                clean[key] = value
+        except (TypeError, ValueError) as e:
+            errors.append(f"'{key}': {e} (got {value!r})")
+    return clean, warnings, errors
 
 
 class PortHandle(QtWidgets.QGraphicsEllipseItem):
@@ -1128,7 +1389,17 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         # between a tag node's "params" and its "payload" key.
         self.params = {p.name: p.default for p in nt.params}
         self.params.update(NODE_SEED_OVERRIDES.get(type_name, {}))
-        self.payload = [1, 0, 1, 1, 0] if type_name.startswith("tag_") else None
+        # Analog tags (tag_analog AM / tag_analog_fm) are tags structurally
+        # (carrier in, reflection out, harvesting gate, PIE wake) but carry
+        # NO bit payload: their second input is the sensor waveform the
+        # middleware's signal generator feeds. All the payload-derived
+        # attributes stay None, which also hides the payload / packets-per-
+        # wake / energy sections of the inspector (they key off
+        # `payload is not None` / these attrs being None). The generator's
+        # wave/frequency are the analog_sensor_* pair just below.
+        is_analog_tag = type_name in ANALOG_TAG_TYPES
+        self.payload = (None if is_analog_tag
+                        else [1, 0, 1, 1, 0] if type_name.startswith("tag_") else None)
 
         # Long-message tags (message_framer.py). "raw": self.payload is
         # the one frame sent, repeated forever. "text": frames
@@ -1136,14 +1407,14 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         # and loops the whole message; self.payload is irrelevant
         # (effective_fragment_bits() below is used instead). None/empty
         # for non-tag_* nodes, same as self.payload.
-        self.payload_mode = "raw" if type_name.startswith("tag_") else None
-        self.message_text = "" if type_name.startswith("tag_") else None
-        self.chunk_bytes = 4 if type_name.startswith("tag_") else None
+        self.payload_mode = None if is_analog_tag else ("raw" if type_name.startswith("tag_") else None)
+        self.message_text = (None if is_analog_tag or not type_name.startswith("tag_") else "")
+        self.chunk_bytes = (None if is_analog_tag or not type_name.startswith("tag_") else 4)
         # "file" mode: third payload_mode -- frames a file's raw bytes
         # via message_framer.build_fragments_from_bytes() (no UTF-8
         # round-trip). file_name is display-only, never transmitted.
-        self.file_bytes = b"" if type_name.startswith("tag_") else None
-        self.file_name = "" if type_name.startswith("tag_") else None
+        self.file_bytes = (None if is_analog_tag or not type_name.startswith("tag_") else b"")
+        self.file_name = (None if is_analog_tag or not type_name.startswith("tag_") else "")
 
         # Readable UI-facing replacement for the raw packet_bits param
         # (registry's "Number of Packet Bits") -- "how many times the
@@ -1157,7 +1428,11 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         # construction time) -- NodeInspector._update_packets_per_wake_
         # info() recomputes it again against the REAL wired preamble the
         # first time this tag's inspector panel is shown or edited.
-        self.packets_per_wake = 3 if type_name.startswith("tag_") else None
+        # None on tag_analog_fm: no payload cycle exists; its
+        # packet_bits (burst length) is seeded directly by
+        # NODE_SEED_OVERRIDES.
+        self.packets_per_wake = (None if is_analog_tag
+                                 else 3 if type_name.startswith("tag_") else None)
         # Tag Loss (dB) -- see _apply_tag_loss(). 0.0 for any tag (no
         # loss, identical to before this existed), None otherwise.
         self.tag_loss_db = 0.0 if type_name.startswith("tag_") else None
@@ -1207,13 +1482,29 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         # UNCHANGED, still illustrative/uncalibrated "units", not
         # joules -- this round's physical grounding only reaches the
         # switching figure, not this one.
-        self.energy_per_bit = 1.0 if type_name.startswith("tag_") else None
-        self.energy_switch_mode = "fet" if type_name.startswith("tag_") else None
-        self.energy_c_gate_fF = 15.0 if type_name.startswith("tag_") else None
-        self.energy_vdd = 3.0 if type_name.startswith("tag_") else None
-        self.energy_r_bias_ohm = 2000.0 if type_name.startswith("tag_") else None
-        self.energy_duty_cycle = 0.5 if type_name.startswith("tag_") else None
-        self.energy_static_rate = 0.0 if type_name.startswith("tag_") else None
+        self.energy_per_bit = (None if is_analog_tag
+                               else 1.0 if type_name.startswith("tag_") else None)
+        self.energy_switch_mode = (None if is_analog_tag
+                                   else "fet" if type_name.startswith("tag_") else None)
+        self.energy_c_gate_fF = (None if is_analog_tag
+                                 else 15.0 if type_name.startswith("tag_") else None)
+        self.energy_vdd = (None if is_analog_tag
+                           else 3.0 if type_name.startswith("tag_") else None)
+        self.energy_r_bias_ohm = (None if is_analog_tag
+                                  else 2000.0 if type_name.startswith("tag_") else None)
+        self.energy_duty_cycle = (None if is_analog_tag
+                                  else 0.5 if type_name.startswith("tag_") else None)
+        self.energy_static_rate = (None if is_analog_tag
+                                   else 0.0 if type_name.startswith("tag_") else None)
+
+        # Sensor source for the analog tags (AM/FM): what the middleware's
+        # signal generator plays into Signal_In. UI-only settings -- the
+        # GNU Radio block never sees them; scene_to_topology() passes them
+        # as the node's "sensor_mode"/"sensor_hz" keys and TopologyMiddleware
+        # builds an analog.sig_source_f (mapped to 0..1, what the tag's
+        # auto-normalizer expects). None for every other node type.
+        self.analog_sensor_mode = "sine" if is_analog_tag else None
+        self.analog_sensor_hz = 1.0 if is_analog_tag else None
 
         # Which output ports get a live "View signal" window --
         # ticked BEFORE Start, not opened while running (tapping an
@@ -1227,9 +1518,14 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         # receiver (not a separate node, not shared/global). bit_rate/
         # samp_rate seeded here are overwritten by scene_to_topology()'s
         # derivation every Validate/Start regardless of what's set.
+        # None where there IS no packet decoder: rx_analog/rx_analog_fm's
+        # Data_Out is the float sensor value, not a bitstream, so scene_to_
+        # topology() builds no decoder for it and every UI section keyed
+        # on decoder_params stays hidden.
         self.decoder_params = (
             {p.name: p.default for p in registry.NODE_TYPES["packet_hex_decoder"].params}
-            if type_name.startswith("rx_") else None
+            if type_name.startswith("rx_") and type_name not in ("rx_analog", "rx_analog_fm")
+            else None
         )
         if self.decoder_params is not None:
             self.decoder_params.update(DECODER_DEFAULTS_BY_RX.get(type_name, {}))
@@ -1582,6 +1878,28 @@ class CanvasView(QtWidgets.QGraphicsView):
         self.fitInView(nodes.adjusted(-100, -100, 100, 100),
                        QtCore.Qt.AspectRatioMode.KeepAspectRatio)
         self.update_scene_bounds()
+        self._update_node_scale_mode()
+
+    # Below this view scale, nodes stop shrinking with the zoom
+    # (ItemIgnoresTransformations): at kilometer-scale layouts (LoRea
+    # cards, 200k px across) a fitted view would render every node a few
+    # pixels tall -- unfindable, undraggable. Pinned, they stay full size
+    # on screen (overlapping freely, which is fine -- position still
+    # reads from the wires/rings) and stay clickable. Wires, rings and
+    # the grid keep scaling normally. Hysteresis-free on purpose: the
+    # toggle is cheap and idempotent.
+    NODE_PIN_ZOOM = 0.5
+
+    def _update_node_scale_mode(self):
+        pin = self._zoom_scale() < self.NODE_PIN_ZOOM
+        scene = self.scene()
+        if scene is None:
+            return
+        for item in scene.items():
+            if isinstance(item, NodeItem):
+                item.setFlag(
+                    QtWidgets.QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations,
+                    pin)
 
     def _zoom_scale(self):
         return abs(self.transform().m11()) or 1.0
@@ -1703,6 +2021,7 @@ class CanvasView(QtWidgets.QGraphicsView):
             self.update_scene_bounds(upcoming_zoom=factor)
             self.scale(factor, factor)
             self.update_scene_bounds()
+            self._update_node_scale_mode()
             event.accept()
             return
         # No modifier: defer to QGraphicsView's own scrollbar wheel
@@ -2314,6 +2633,127 @@ class SignalViewWindow(QtWidgets.QWidget):
         super().closeEvent(event)
 
 
+class LinkBudgetWindow(QtWidgets.QDialog):
+    """Live per-point power table for one run (the toolbar's "Link
+    budget" checkbox). Each row is one SignalProbe tap on a standard
+    point -- sender out, tag in (forward channel out), tag reflected out,
+    receiver in (return channel out) -- showing measured power in dBm.
+
+    dBm is REAL here, not the signal view's "(rel.)" scale: the sim's
+    samples are physical (|x|^2 = watts, core/units.py), so
+    10*log10(mean|x|^2 * 1000) is absolute dBm. "Now" is the freshest
+    1024-sample window (bursty -- the tag only transmits in gated
+    bursts); "Peak" holds the highest window since Start so the burst
+    level stays readable between bursts. "Noise floor" is that channel's
+    own noise_volt_c1 converted to dBm -- at long range the rx-input row
+    sits AT its floor because the tag tone is below the noise there; the
+    receiver's one-bit integration (~+29 dB at 2.5 kbps) is what digs it
+    out, which is exactly the dB story this table exists to show."""
+
+    POLL_MS = 500
+
+    def __init__(self, taps, on_closed=None, parent=None):
+        """taps: [(label, SignalProbe, noise_floor_dbm_or_None), ...]"""
+        super().__init__(parent)
+        self.setWindowTitle("Link budget (live)")
+        self._on_closed = on_closed
+        self._taps = taps
+        self._peaks = [None] * len(taps)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        self.table = QtWidgets.QTableWidget(len(taps), 4)
+        self.table.setHorizontalHeaderLabels(
+            ["Point", "Now (dBm)", "Peak (dBm)", "Noise floor (dBm)"])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        for row, (label, _probe, floor) in enumerate(taps):
+            self.table.setItem(row, 0, QtWidgets.QTableWidgetItem(label))
+            self.table.setItem(row, 1, QtWidgets.QTableWidgetItem("--"))
+            self.table.setItem(row, 2, QtWidgets.QTableWidgetItem("--"))
+            self.table.setItem(row, 3, QtWidgets.QTableWidgetItem(
+                "--" if floor is None else f"{floor:.1f}"))
+        layout.addWidget(self.table)
+
+        note = QtWidgets.QLabel(
+            "Read during a burst (Fragments tab filling) -- between bursts the "
+            "'Now' column drops to the noise floor. If a receiver input reads at "
+            "its noise floor but packets still decode, that's the FSK detector's "
+            "one-bit integration digging the tone out (~+29 dB at 2.5 kbps).")
+        note.setStyleSheet("color: #666666; font-style: italic;")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        button_row = QtWidgets.QHBoxLayout()
+        button_row.addStretch(1)
+        copy_button = QtWidgets.QPushButton("Copy CSV")
+        copy_button.setToolTip(
+            "Copy the whole table to the clipboard as CSV (point, now_dBm, "
+            "peak_dBm, noise_floor_dBm) -- paste straight into a notes file "
+            "or spreadsheet.")
+        copy_button.clicked.connect(self._copy_csv)
+        button_row.addWidget(copy_button)
+        layout.addLayout(button_row)
+
+        self._timer = QtCore.QTimer(self)
+        self._timer.timeout.connect(self._poll)
+        self._timer.start(self.POLL_MS)
+        self._poll()
+
+    @staticmethod
+    def _power_dbm(samples):
+        if not samples:
+            return None
+        arr = np.asarray(samples)
+        p = float(np.mean(np.abs(arr) ** 2))
+        if p <= 0:
+            return None
+        return 10.0 * np.log10(p) + 30.0  # |x|^2 = watts -> dBm
+
+    def _poll(self):
+        for row, (_label, probe, _floor) in enumerate(self._taps):
+            dbm = self._power_dbm(probe.read_snapshot())
+            if dbm is None:
+                continue
+            self.table.item(row, 1).setText(f"{dbm:.1f}")
+            if self._peaks[row] is None or dbm > self._peaks[row]:
+                self._peaks[row] = dbm
+                self.table.item(row, 2).setText(f"{dbm:.1f}")
+
+    def _copy_csv(self):
+        """Clipboard export of the current table as CSV -- same values on
+        screen, quoted via the csv module so labels with commas stay one
+        field."""
+        import io
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["point", "now_dbm", "peak_dbm", "noise_floor_dbm"])
+        for row in range(self.table.rowCount()):
+            writer.writerow([self.table.item(row, col).text() if self.table.item(row, col) else ""
+                             for col in range(4)])
+        QtGui.QGuiApplication.clipboard().setText(buf.getvalue())
+        self.setWindowTitle("Link budget (CSV copied to clipboard)")
+
+    def freeze(self):
+        """Stop polling and detach the probes, keeping the last numbers
+        on screen -- called by on_stop() BEFORE the flowgraph stops (the
+        probes' lock/disconnect must hit a still-running top_block, same
+        rule as the signal-view window)."""
+        self._timer.stop()
+        for _label, probe, _floor in self._taps:
+            try:
+                probe.teardown()
+            except Exception:
+                pass
+        self.setWindowTitle("Link budget (run stopped -- last values)")
+
+    def closeEvent(self, event):
+        self.freeze()
+        if self._on_closed is not None:
+            self._on_closed(self)
+        super().closeEvent(event)
+
+
 class NodeInspector(QtWidgets.QWidget):
     """Right-side property panel for the currently selected node.
     Rebuilds its param form from registry.NODE_TYPES[...].params on
@@ -2362,6 +2802,34 @@ class NodeInspector(QtWidgets.QWidget):
         self.id_edit.editingFinished.connect(self._on_id_changed)
         id_row.addRow("Node ID", self.id_edit)
         outer.addLayout(id_row)
+
+        # Per-node config export/import (YAML or JSON): the node's registry
+        # params as a small self-describing file (node_type + params), so a
+        # tuned tag/receiver/sender/channel can be saved, edited, shared and
+        # re-applied to another node of the SAME type. Payload/message,
+        # energy estimate and sensor settings are deliberately NOT part of
+        # it -- those stay editable on the node itself. Import validates
+        # type match + per-param types and refuses incompatible files.
+        config_row = QtWidgets.QHBoxLayout()
+        self.export_config_button = QtWidgets.QPushButton("Export config...")
+        self.export_config_button.setToolTip(
+            "Save this node's settings (block type + all its parameters) to a "
+            "YAML or JSON file -- e.g. to reuse a tuned tag/receiver/channel "
+            "later or share it. Payload text, energy estimate and sensor "
+            "source are not included.")
+        self.export_config_button.clicked.connect(self._on_export_config)
+        self.import_config_button = QtWidgets.QPushButton("Import config...")
+        self.import_config_button.setToolTip(
+            "Load a previously exported config file into THIS node. The file's "
+            "block type must match the selected node exactly (a tag_fsk config "
+            "only loads onto a tag_fsk node) -- incompatible files are refused. "
+            "Parameters missing from the file keep their current values; "
+            "unknown keys are ignored with a warning.")
+        self.import_config_button.clicked.connect(self._on_import_config)
+        config_row.addWidget(self.export_config_button)
+        config_row.addWidget(self.import_config_button)
+        config_row.addStretch(1)
+        outer.addLayout(config_row)
 
         # Everything below the Node ID -- modulation/payload selectors,
         # the params form, and the ports summary -- lives in ONE
@@ -2542,6 +3010,45 @@ class NodeInspector(QtWidgets.QWidget):
         # "Consumed (switching)" is now derived from a real FET/CMOS or
         # BJT switch-device formula (_switch_energy_per_bit_joules()),
         # in real joules -- "Consumed (staying active)" (energy_
+        # Sensor source -- analog tags (AM/FM) only. The middleware plays
+        # this wave into the tag's Signal_In port (its "sensor"): which
+        # wave and how fast it varies. UI-only -- never a registry Param,
+        # the GNU Radio tag block never sees it (TopologyMiddleware builds
+        # an analog.sig_source_f from it, mapped to 0..1). Hidden for every
+        # other node type, same gating as the Energy group.
+        self.sensor_group = QtWidgets.QGroupBox("Sensor source")
+        sensor_layout = QtWidgets.QVBoxLayout(self.sensor_group)
+        self.scroll_layout.addWidget(self.sensor_group)
+
+        self.sensor_mode_label = QtWidgets.QLabel("Wave")
+        self.sensor_mode_combo = NoScrollComboBox()
+        for _label, _key in (("Sine", "sine"), ("Square", "square"),
+                             ("Triangle", "triangle"), ("Constant (mid)", "constant")):
+            self.sensor_mode_combo.addItem(_label, _key)
+        self.sensor_mode_combo.setToolTip(
+            "What the built-in signal generator plays into this tag's sensor "
+            "input. The tag's auto-normalizer maps whatever arrives to 0..1, "
+            "so the whole wave is always visible. 'Constant' holds the mid "
+            "value (a static reading)."
+        )
+        self.sensor_mode_combo.currentIndexChanged.connect(self._on_sensor_mode_changed)
+        sensor_layout.addWidget(self.sensor_mode_label)
+        sensor_layout.addWidget(self.sensor_mode_combo)
+
+        self.sensor_hz_label = QtWidgets.QLabel("Frequency (Hz)")
+        self.sensor_hz_spin = NoScrollDoubleSpinBox()
+        self.sensor_hz_spin.setRange(0.001, 1e6)
+        self.sensor_hz_spin.setDecimals(3)
+        self.sensor_hz_spin.setSingleStep(0.5)
+        self.sensor_hz_spin.setToolTip(
+            "How fast the sensor wave varies. Default 1 Hz = one full "
+            "0..1..0 sweep per second. (An uploaded/recorded sensor trace "
+            "is future work -- today the generator is the sensor.)"
+        )
+        self.sensor_hz_spin.valueChanged.connect(self._on_sensor_hz_changed)
+        sensor_layout.addWidget(self.sensor_hz_label)
+        sensor_layout.addWidget(self.sensor_hz_spin)
+
         # static_rate) is UNCHANGED, still illustrative/uncalibrated
         # "units". Grouped in one QGroupBox so show_node()/show_edge()
         # toggle one widget's visibility instead of every child
@@ -2711,6 +3218,90 @@ class NodeInspector(QtWidgets.QWidget):
 
         self.setEnabled(False)
 
+    def _config_target(self):
+        """What Export/Import config act on: the selected node's
+        (type_name, params) or, when a channel edge is selected, the
+        edge's channel_params under the pseudo-type "channel". None when
+        there's nothing applicable (nothing selected, or an old-layout
+        plain edge with no channel settings)."""
+        if self.current_node is not None:
+            return self.current_node.type_name, self.current_node.params, "node"
+        if (self.current_edge is not None
+                and self.current_edge.channel_params is not None):
+            return "channel", self.current_edge.channel_params, "edge"
+        return None
+
+    def _on_export_config(self):
+        target = self._config_target()
+        if target is None:
+            QtWidgets.QMessageBox.information(
+                self, "Export config", "Select a node (or a channel arrow) first.")
+            return
+        type_name, params, _kind = target
+        path, chosen_filter = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export config", f"{type_name}_config.yaml",
+            "YAML (*.yaml *.yml);;JSON (*.json)")
+        if not path:
+            return
+        if not path.endswith((".yaml", ".yml", ".json")):
+            path += ".json" if "JSON" in chosen_filter else ".yaml"
+        try:
+            _write_node_config(path, type_name, dict(params))
+        except (OSError, ValueError) as e:
+            QtWidgets.QMessageBox.warning(self, "Export config", str(e))
+            return
+        self.window.status.showMessage(f"Config exported to {path}", 5000)
+
+    def _on_import_config(self):
+        target = self._config_target()
+        if target is None:
+            QtWidgets.QMessageBox.information(
+                self, "Import config", "Select a node (or a channel arrow) first.")
+            return
+        type_name, params, kind = target
+        path, _selected = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Import config", "",
+            "Configs (*.yaml *.yml *.json);;All files (*)")
+        if not path:
+            return
+        try:
+            file_type, raw_params = _read_node_config(path)
+        except ValueError as e:
+            QtWidgets.QMessageBox.warning(self, "Import config", str(e))
+            return
+        if file_type != type_name:
+            QtWidgets.QMessageBox.warning(
+                self, "Import config",
+                f"Incompatible config: the file is for '{file_type}', but the "
+                f"selected {'node' if kind == 'node' else 'channel'} is "
+                f"'{type_name}'.\n\nConfigs only load onto the exact same block "
+                "type -- use the modulation selector to convert a node first.")
+            return
+        clean, warnings, errors = _validate_config_params(type_name, raw_params)
+        if errors:
+            QtWidgets.QMessageBox.warning(
+                self, "Import config",
+                "Nothing was applied -- fix these values and retry:\n\n"
+                + "\n".join(errors))
+            return
+        params.update(clean)
+        # A typed channel distance normally moves the downstream node (see
+        # set_channel_edge_distance) -- an imported one should behave the
+        # same way so the canvas doesn't silently disagree with the value.
+        if kind == "edge" and "distance" in clean:
+            self.window.set_channel_edge_distance(self.current_edge,
+                                                  float(clean["distance"]))
+        # Refresh the panel so the imported values are visible immediately.
+        if kind == "node":
+            self.show_node(self.current_node)
+        else:
+            self.show_edge(self.current_edge)
+        msg = (f"Applied {len(clean)} parameter(s) from "
+               f"{os.path.basename(path)}")
+        if warnings:
+            msg += " -- skipped: " + "; ".join(warnings)
+        self.window.status.showMessage(msg, 9000)
+
     def show_node(self, node_item):
         # A reader's hidden rx half is never scene-added, so node_item
         # can only ever be the sender half in practice -- the
@@ -2762,6 +3353,7 @@ class NodeInspector(QtWidgets.QWidget):
             self.tag_loss_label.setVisible(False)
             self.tag_loss_spin.setVisible(False)
             self.energy_group.setVisible(False)
+            self.sensor_group.setVisible(False)
             self.ports_label.setText("")
             return
 
@@ -2912,6 +3504,23 @@ class NodeInspector(QtWidgets.QWidget):
             self._update_energy_mode_visibility(node_item.energy_switch_mode)
             self._update_energy_info_label()
 
+        # Sensor source -- analog tags only (AM/FM). Seeded from the node,
+        # written straight back to it by the two handlers.
+        show_sensor = node_item.analog_sensor_mode is not None
+        self.sensor_group.setVisible(show_sensor)
+        if show_sensor:
+            self._updating_sensor_combo = True
+            idx = self.sensor_mode_combo.findData(node_item.analog_sensor_mode)
+            if idx >= 0:
+                self.sensor_mode_combo.setCurrentIndex(idx)
+            self._updating_sensor_combo = False
+            self.sensor_hz_spin.blockSignals(True)
+            self.sensor_hz_spin.setValue(float(node_item.analog_sensor_hz or 1.0))
+            self.sensor_hz_spin.blockSignals(False)
+            is_const = node_item.analog_sensor_mode == "constant"
+            self.sensor_hz_label.setEnabled(not is_const)
+            self.sensor_hz_spin.setEnabled(not is_const)
+
         # Recompute decoder config before building the params form, so
         # the panel never shows a stale placement-time default.
         # notify=False: this call IS the refresh, must not retrigger
@@ -2937,6 +3546,10 @@ class NodeInspector(QtWidgets.QWidget):
         # currently) would fall back to the trailing insert below.
         advanced_toggle_inserted = False
         for p in nt.params:
+            # Sample rate lives ONLY in the toolbar's global box (stamped
+            # onto every block at Start) -- never shown per block.
+            if p.name in ("samp_rate", "samp_rate_c1", "samp_rate_send"):
+                continue
             # si_enable/si_isolation_db used to be hidden on a standalone
             # rx; now shown (LEAK_TOOLTIPS explains what they mean there).
             widget = self._make_param_widget(p.name, node_item.params.get(p.name, p.default))
@@ -3062,6 +3675,8 @@ class NodeInspector(QtWidgets.QWidget):
             self._add_section_header("Receiver Settings (this reader)")
             rnt = registry.NODE_TYPES[reader_rx_item.type_name]
             for p in rnt.params:
+                if p.name in ("samp_rate", "samp_rate_c1", "samp_rate_send"):
+                    continue  # global-only, see show_node's params loop
                 widget = make_param_widget(
                     p.name, reader_rx_item.params.get(p.name, p.default),
                     self._on_reader_rx_param_changed)
@@ -3174,6 +3789,7 @@ class NodeInspector(QtWidgets.QWidget):
         self.tag_loss_label.setVisible(False)
         self.tag_loss_spin.setVisible(False)
         self.energy_group.setVisible(False)
+        self.sensor_group.setVisible(False)
 
         ch_nt = registry.NODE_TYPES["channel"]
         # channel has no "enable_gated" row -- always the generic rule,
@@ -3195,6 +3811,52 @@ class NodeInspector(QtWidgets.QWidget):
         if not advanced_toggle_inserted:
             self._insert_advanced_toggle_row()
         self._update_fading_field_states()
+
+        # "Max noise (from receiver spec)" helper -- translates a
+        # receiver's datasheet sensitivity into the MOST noise (over the
+        # sim's 2 MHz window) that receiver can tolerate. It's a
+        # capability bound, NOT a prediction of this channel's noise:
+        # real channels can be quieter (that's your link margin) or
+        # noisier (the link fails). Type any value you like -- the
+        # helper only suggests the limit. (Also: a data rate is not a
+        # noise bandwidth -- datasheet-to-sim-translation-guide.md §2.)
+        sens_box = QtWidgets.QGroupBox("Max noise (from receiver spec)")
+        sens_form = QtWidgets.QFormLayout(sens_box)
+        self.sens_dbm_spin = NoScrollDoubleSpinBox()
+        self.sens_dbm_spin.setRange(-150.0, 0.0)
+        self.sens_dbm_spin.setDecimals(1)
+        self.sens_dbm_spin.setSuffix(" dBm")
+        self.sens_dbm_spin.setToolTip(
+            "The receiving device's sensitivity (weakest signal it can still "
+            "decode), from its datasheet or a paper.")
+        sens_form.addRow("Sensitivity", self.sens_dbm_spin)
+        self.sens_bw_spin = NoScrollDoubleSpinBox()
+        self.sens_bw_spin.setRange(0.1, 10000.0)
+        self.sens_bw_spin.setDecimals(1)
+        self.sens_bw_spin.setSuffix(" kHz")
+        self.sens_bw_spin.setToolTip(
+            "The receiving device's actual listening bandwidth in kHz -- its "
+            "datasheet minimum filter or configured capture bandwidth, NOT a "
+            "data rate. (e.g. CC1310 ~2-4 kHz; CC2500 minimum ~14 kHz.)")
+        sens_form.addRow("Bandwidth", self.sens_bw_spin)
+        sens_apply = QtWidgets.QPushButton("Set Noise to this limit")
+        sens_apply.setToolTip(
+            "Fill the Noise field with the most noise this receiver tolerates: "
+            "noise = sensitivity + 10·log10(2 MHz / BW). The field updates "
+            "immediately and stays freely editable -- quieter gives margin, "
+            "noisier breaks the link.")
+        sens_apply.clicked.connect(self._on_sensitivity_to_noise)
+        sens_form.addRow(sens_apply)
+        # Prefill from what the Noise field currently implies (reverse of
+        # the forward conversion, at a 14 kHz reference bandwidth), so the
+        # two numbers always describe the CURRENT setting.
+        self._sens_edge = edge_item
+        cur_raw = edge_item.channel_params.get("noise_volt_c1")
+        if cur_raw:
+            cur_dbm = units.raw_to_dbm("noise_volt_c1", float(cur_raw))
+            self.sens_dbm_spin.setValue(cur_dbm - 10.0 * math.log10(
+                SAMP_RATE / (self.sens_bw_spin.value() * 1e3)))
+        self.params_form.addRow(sens_box)
 
         # Polarization loss: UI-only link setting (POL_LOSS_KEY), shown
         # with the other advanced antenna settings.
@@ -3236,6 +3898,26 @@ class NodeInspector(QtWidgets.QWidget):
         # scene_to_topology() call, not whatever stale value this show_
         # edge() call happened to see.
         self._add_signal_checkboxes_for("channel", edge_item, "channel")
+
+    def _on_sensitivity_to_noise(self):
+        """Sensitivity (dBm) + bandwidth (kHz) -> channel noise_volt_c1
+        (dBm over the sim's 2 MHz window), written through the same
+        _on_channel_param_changed path a hand edit uses (reader-shadow
+        mirroring included). Rebuilds the panel afterwards so the Noise
+        field SHOWES the new value immediately, and re-fills these two
+        spins with what the new setting implies (reverse conversion)."""
+        sens_dbm = self.sens_dbm_spin.value()
+        bw_hz = self.sens_bw_spin.value() * 1e3
+        noise_dbm = sens_dbm + 10.0 * math.log10(SAMP_RATE / bw_hz)
+        self._on_channel_param_changed("noise_volt_c1",
+                                       units.dbm_to_raw("noise_volt_c1", noise_dbm))
+        if self.current_edge is not None:
+            self.show_edge(self.current_edge)  # Noise field now shows it
+        self.window.status.showMessage(
+            f"Max tolerable noise for this receiver: {noise_dbm:.1f} dBm "
+            f"(from {sens_dbm:g} dBm in {bw_hz / 1e3:g} kHz) -- the Noise "
+            "field is set to it and stays freely editable: quieter = margin, "
+            "noisier = link starts failing.", 10000)
 
     def refresh_after_run_state_change(self):
         """Called from CanvasWindow.on_start()/on_stop() -- re-shows
@@ -3905,6 +4587,23 @@ class NodeInspector(QtWidgets.QWidget):
             widget.setValue(packet_bits)
             widget.blockSignals(False)
 
+    def _on_sensor_mode_changed(self, _idx):
+        node = self.current_node
+        if node is None or node.analog_sensor_mode is None:
+            return
+        node.analog_sensor_mode = self.sensor_mode_combo.currentData()
+        # Constant has no meaningful frequency -- dim the field, don't hide
+        # it (keeps the layout from jumping).
+        is_const = node.analog_sensor_mode == "constant"
+        self.sensor_hz_label.setEnabled(not is_const)
+        self.sensor_hz_spin.setEnabled(not is_const)
+
+    def _on_sensor_hz_changed(self, value):
+        node = self.current_node
+        if node is None or node.analog_sensor_hz is None:
+            return
+        node.analog_sensor_hz = float(value)
+
     def _update_energy_mode_visibility(self, mode):
         """Shows only the fields the active switch_mode actually uses:
         FET mode needs C_gate, BJT mode needs R_bias + duty_cycle; Vdd
@@ -4160,7 +4859,165 @@ class CanvasWindow(QtWidgets.QMainWindow):
         palette_box = QtWidgets.QGroupBox("Node palette (drag onto canvas)")
         palette_layout = QtWidgets.QVBoxLayout(palette_box)
         self.palette_list = NodePaletteList()
-        palette_layout.addWidget(self.palette_list)
+        palette_layout.addWidget(self.palette_list, 1)
+
+        # --- Sweep panel: automated parameter sweeps (one param, one
+        # element, N steps). Enable, select an edge or node, pick a
+        # param, set From/To/Steps and a per-step run time, then Run
+        # Sweep: each step applies the value, Starts the sim fresh, runs
+        # the fixed duration, captures a BER+SNR point onto the existing
+        # BER-vs-SNR plot machinery, Stops, and advances. Disabled =
+        # normal single runs, nothing changes. Deliberately limited to
+        # single-param sweeps (multi-param grids are a possible v2; the
+        # engine below already takes its steps as a list).
+        self._sweep_target = None    # ("edge"|"node", item) from selection
+        self._sweep_state = None     # active sweep bookkeeping, None = idle
+        self._sweep_internal_stop = False
+
+        self.sweep_group = QtWidgets.QGroupBox("Sweep")
+        sweep_form = QtWidgets.QFormLayout(self.sweep_group)
+        self.sweep_enable = QtWidgets.QCheckBox("Enable sweep")
+        self.sweep_enable.setToolTip(
+            "Automate a parameter sweep: select ONE edge (channel) or node, "
+            "pick a parameter, set From/To and the number of steps (= runs), "
+            "then Run Sweep. Each step runs the sim fresh for the set "
+            "duration and adds its BER point to the BER-vs-SNR plot. "
+            "Requires exactly one sender (or reader), one tag and one "
+            "receiver on the canvas.")
+        self.sweep_enable.toggled.connect(self._on_sweep_enable_toggled)
+        sweep_form.addRow(self.sweep_enable)
+
+        self.sweep_controls = QtWidgets.QWidget()
+        controls_form = QtWidgets.QFormLayout(self.sweep_controls)
+        controls_form.setContentsMargins(0, 0, 0, 0)
+        self.sweep_target_label = QtWidgets.QLabel("Select one edge or node")
+        self.sweep_target_label.setWordWrap(True)
+        self.sweep_target_label.setStyleSheet("color: #666666; font-style: italic;")
+        controls_form.addRow(self.sweep_target_label)
+
+        self.sweep_param_combo = NoScrollComboBox()
+        self.sweep_param_combo.currentIndexChanged.connect(self._on_sweep_param_changed)
+        controls_form.addRow("Parameter", self.sweep_param_combo)
+
+        self.sweep_from_spin = NoScrollDoubleSpinBox()
+        # Tight range on purpose: a huge range bloats the spinbox's size
+        # hint, which is what made the whole left panel (and window)
+        # grow when the sweep panel was shown.
+        self.sweep_from_spin.setRange(-1e6, 1e6)
+        self.sweep_from_spin.setDecimals(4)
+        controls_form.addRow("From", self.sweep_from_spin)
+        self.sweep_to_spin = NoScrollDoubleSpinBox()
+        self.sweep_to_spin.setRange(-1e6, 1e6)
+        self.sweep_to_spin.setDecimals(4)
+        controls_form.addRow("To", self.sweep_to_spin)
+        self.sweep_steps_spin = QtWidgets.QSpinBox()
+        self.sweep_steps_spin.setRange(2, 100)
+        self.sweep_steps_spin.setValue(5)
+        self.sweep_steps_spin.setToolTip("Number of runs. Values are spaced "
+                                         "linearly from From to To (To may be "
+                                         "smaller than From -- a descending sweep).")
+        controls_form.addRow("Steps (runs)", self.sweep_steps_spin)
+        self.sweep_duration_spin = NoScrollDoubleSpinBox()
+        self.sweep_duration_spin.setRange(1.0, 600.0)
+        self.sweep_duration_spin.setDecimals(1)
+        self.sweep_duration_spin.setValue(5.0)
+        self.sweep_duration_spin.setSuffix(" s")
+        self.sweep_duration_spin.setToolTip(
+            "How long each step's run lasts. Each step is a fresh Start, so "
+            "the usual first-packet settling applies per step -- BER is "
+            "unaffected (it compares bits), but don't read per-step message "
+            "counts as exact.")
+        controls_form.addRow("Run time per step", self.sweep_duration_spin)
+
+        self.sweep_run_button = QtWidgets.QPushButton("Run Sweep")
+        self.sweep_run_button.clicked.connect(self.on_run_sweep)
+        controls_form.addRow(self.sweep_run_button)
+
+        # Save buttons for the LAST sweep's outputs. Both read from
+        # state that survives the sweep itself: plot points live in
+        # ber_vs_snr_points (already persistent until the next sweep or
+        # a fresh canvas), the results table until the next Run Sweep.
+        save_row = QtWidgets.QHBoxLayout()
+        self.sweep_save_plot_button = QtWidgets.QPushButton("Save plot...")
+        self.sweep_save_plot_button.setToolTip(
+            "Save the BER-vs-SNR plot (theory curve + all captured sweep "
+            "points) as a PNG/PDF/SVG image file. Works any time after a "
+            "sweep -- the points are kept until the next sweep replaces them.")
+        self.sweep_save_plot_button.clicked.connect(self._on_sweep_save_plot)
+        self.sweep_save_table_button = QtWidgets.QPushButton("Save table CSV...")
+        self.sweep_save_table_button.setToolTip(
+            "Save the sweep results table (step value, BER, bits compared) "
+            "as a CSV file.")
+        self.sweep_save_table_button.clicked.connect(self._on_sweep_save_table)
+        save_row.addWidget(self.sweep_save_plot_button)
+        save_row.addWidget(self.sweep_save_table_button)
+        controls_form.addRow(save_row)
+        self._last_sweep_rx_id = None
+        self._last_sweep_param_label = ""
+        self.sweep_status_label = QtWidgets.QLabel("")
+        self.sweep_status_label.setWordWrap(True)
+        self.sweep_status_label.setStyleSheet("color: #666666;")
+        controls_form.addRow(self.sweep_status_label)
+
+        self.sweep_results_table = QtWidgets.QTableWidget(0, 3)
+        self.sweep_results_table.setHorizontalHeaderLabels(["Value", "BER", "Bits"])
+        self.sweep_results_table.horizontalHeader().setStretchLastSection(True)
+        self.sweep_results_table.verticalHeader().setVisible(False)
+        self.sweep_results_table.setEditTriggers(
+            QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.sweep_results_table.setMaximumHeight(140)
+        controls_form.addRow(self.sweep_results_table)
+
+        self.sweep_controls.setVisible(False)
+        sweep_form.addRow(self.sweep_controls)
+        palette_layout.addWidget(self.sweep_group)
+
+        # Global settings that lived in the toolbar until they pushed its
+        # minimum width past the window's: every toolbar widget counts
+        # toward the window's horizontal minimum, and the row had no room
+        # left (the canvas went "rigid"). They live in the left column
+        # now -- same controls, same behavior.
+        settings_form = QtWidgets.QFormLayout()
+        settings_form.setContentsMargins(0, 0, 0, 0)
+        # The ONE place the simulation sample rate is set (2026-12-06 --
+        # it used to be a "Sample Rate" field on every block; that's now
+        # hidden everywhere and stamped from here at Start, see
+        # scene_to_topology()). Every block's internal rate, the sensor
+        # generator and the decoders all follow this single value.
+        self.global_samp_rate = float(SAMP_RATE)
+        self.samp_rate_spin = NoScrollDoubleSpinBox()
+        self.samp_rate_spin.setRange(1e3, 1e8)
+        self.samp_rate_spin.setDecimals(0)
+        self.samp_rate_spin.setSingleStep(1e5)
+        self.samp_rate_spin.setSuffix(" Hz")
+        self.samp_rate_spin.setValue(self.global_samp_rate)
+        self.samp_rate_spin.setToolTip(
+            "The simulator's one sample rate -- how fast every block runs, in "
+            "samples/second. Default 2 MHz: the whole simulated bandwidth fits "
+            "inside it, and the validated defaults (subcarrier tones, noise "
+            "conversions, FSK detector windows) assume it.\n"
+            "Advanced: raising it widens the usable band (more room for "
+            "subcarrier tones) but every run gets proportionally slower. "
+            "Hidden from every block's panel on purpose -- this box is the "
+            "only place it exists."
+        )
+        self.samp_rate_spin.valueChanged.connect(self._on_global_samp_rate_changed)
+        settings_form.addRow("Sample rate (Hz)", self.samp_rate_spin)
+        # Link budget: at Start, auto-tap the four standard power points
+        # (sender out / tag in / tag out / rx in) with SignalProbes and
+        # show a live dBm table (LinkBudgetWindow). The per-point answer
+        # to "where did my dBs go" -- absolute dBm, not the signal view's
+        # relative scale, because the sim's samples ARE watts (|x|^2).
+        self.link_budget_checkbox = QtWidgets.QCheckBox("Open link-budget panel")
+        self.link_budget_checkbox.setToolTip(
+            "Tick BEFORE Start: taps the standard power points (sender out, each "
+            "tag's input, each tag's reflected output, each receiver's input) and "
+            "opens a live table of the measured power in dBm at each, next to that "
+            "channel's noise floor. Run it during a burst (Fragments tab filling) "
+            "to see the budget; the Peak column holds the burst level so you can "
+            "read it after. One run is enough -- the taps are passive.")
+        settings_form.addRow(self.link_budget_checkbox)
+        palette_layout.addLayout(settings_form)
         self.main_splitter.addWidget(palette_box)
 
         # A splitter pane has to be an actual widget, not a bare layout
@@ -4237,6 +5094,11 @@ class CanvasWindow(QtWidgets.QMainWindow):
         self.decoder_ber_stats = {}   # decoder_id -> {"errors", "bits"}
         self.decoder_ber_labels = {}  # decoder_id -> QLabel (cumulative BER)
         self.decoder_preambles = {}   # decoder_id -> synced preamble string
+        # Live LinkBudgetWindow for the current run (toolbar "Link
+        # budget" checkbox), or None. Probes inside it are torn down by
+        # on_stop() BEFORE the flowgraph stops, same rule as the
+        # signal-view window.
+        self._link_budget_window = None
         # rx node_id -> [{"snr_db", "ber", "n_wrong", "n_bits", "tag_id"}, ...]
         # -- "Capture point"'s running BER-vs-SNR measurements for that
         # receiver. Deliberately NOT reset by _rebuild_decoder_docks()
@@ -4317,6 +5179,7 @@ class CanvasWindow(QtWidgets.QMainWindow):
                  energy_r_bias_ohm=None, energy_duty_cycle=None,
                  decode_snr_threshold_db=None,
                  ring_fade_margin_db=None,
+                 analog_sensor_mode=None, analog_sensor_hz=None,
                  add_to_scene=True, icon_type_name=None):
         """add_to_scene=False registers the NodeItem in self.nodes
         without scene().addItem() -- used only for a reader's hidden rx
@@ -4433,8 +5296,13 @@ class CanvasWindow(QtWidgets.QMainWindow):
             item.decode_snr_threshold_db = decode_snr_threshold_db
         if ring_fade_margin_db is not None:
             item.ring_fade_margin_db = float(ring_fade_margin_db)
+        if analog_sensor_mode is not None and item.analog_sensor_mode is not None:
+            item.analog_sensor_mode = analog_sensor_mode
+        if analog_sensor_hz is not None and item.analog_sensor_hz is not None:
+            item.analog_sensor_hz = float(analog_sensor_hz)
         if add_to_scene:
             self.view.scene().addItem(item)
+            self.view._update_node_scale_mode()  # new node respects a zoomed-out view
         self.nodes[node_id] = item
         if add_to_scene:
             self.view.update_scene_bounds()
@@ -4789,6 +5657,15 @@ class CanvasWindow(QtWidgets.QMainWindow):
                 if ring_drawn_for_tag:
                     tag.set_identity_highlight(color)
                 continue
+            if tag.type_name in ANALOG_TAG_TYPES:
+                # No packet decode exists for the analog tags (their
+                # receivers read a sensor value, not bits), so there is
+                # no decode ring to draw -- the wake-up ring above is the
+                # only ring they get. Their gammas also use the
+                # custom_g0_* names the formula below doesn't read.
+                if ring_drawn_for_tag:
+                    tag.set_identity_highlight(color)
+                continue
             receiver = ret_edge.to_node
             if not receiver.show_decode_range:
                 if ring_drawn_for_tag:
@@ -4831,7 +5708,11 @@ class CanvasWindow(QtWidgets.QMainWindow):
                 float(ret_noise_volt_c1),
                 snr_threshold_db=snr_threshold_db,
                 fwd_path_loss_exp=float(edge.channel_params.get("path_loss_exp", 2.0)),
-                ret_path_loss_exp=float(ret_edge.channel_params.get("path_loss_exp", 2.0)))
+                ret_path_loss_exp=float(ret_edge.channel_params.get("path_loss_exp", 2.0)),
+                # Square-wave subcarrier tags put only the fundamental's
+                # 2/pi of the swing into each tone (the Voigt sideband
+                # factor); the classic tags use the whole swing.
+                swing_scale=(2.0 / math.pi if tag.type_name == "tag_fsk" else 1.0))
             if not (decode_radius_m > 0) or decode_radius_m == float("inf"):
                 if ring_drawn_for_tag:
                     tag.set_identity_highlight(color)
@@ -4878,28 +5759,35 @@ class CanvasWindow(QtWidgets.QMainWindow):
 
     def set_channel_edge_distance(self, edge, meters):
         """Inverse of EdgeItem.sync_distance_from_position(): typing a
-        distance moves this edge's TAG endpoint (never sender/receiver,
-        which other tags' edges may share) so the on-canvas gap matches.
+        distance moves the edge's DOWNSTREAM (right-side) node so the
+        on-canvas gap matches -- the tag on a forward (sender->tag)
+        edge, the receiver on a return (tag->rx) edge. The upstream
+        (left-side) node never moves: typing a return distance no longer
+        shoves the tag and silently rewrites the forward distance (the
+        old behavior, which made distance sweeps like the LoRea cards
+        maddening -- every return edit invalidated the forward leg).
         Moving the node fires NodeItem.itemChange() -> update_edges_for_node()
-        as a manual drag would, which re-syncs this edge's distance (and
-        the tag's other channel edge, if any) from the new position.
+        as a manual drag would, re-syncing this edge's distance (and any
+        other edge touching the moved node) from the new position.
 
-        A tag has up to two channel edges (forward + return) anchored to
-        the SAME tag node, so moving it shifts both ports together.
-        _solve_tag_move() picks the translation that hits the NEW typed
-        distance while leaving the OTHER edge's current distance
-        unchanged (via circle/circle intersection), instead of a naive
-        ray-slide that would silently perturb the other edge too."""
+        Forward edges keep the careful behavior: _solve_tag_move() picks
+        the tag translation that hits the NEW typed distance while
+        leaving the return edge's distance unchanged (circle/circle
+        intersection), since the tag sits between two channels. Return
+        edges just extend/shrink the tag->rx line to the right (no
+        circle solve -- the receiver is a leaf). Note: if several tags
+        feed the SAME receiver, moving that receiver re-syncs ALL their
+        return distances to the new geometry -- that's real, not a bug;
+        per-tag return distances only exist while the rx stays put."""
         if edge.role == "forward":
             anchor_node, anchor_key = edge.from_node, ("out", edge.from_port_name)
             mover_node, mover_key = edge.to_node, ("in", edge.to_port_name)
             other_edge = next((e for e in self.edges
                                 if e.role == "return" and e.from_node is mover_node), None)
         elif edge.role == "return":
-            anchor_node, anchor_key = edge.to_node, ("in", edge.to_port_name)
-            mover_node, mover_key = edge.from_node, ("out", edge.from_port_name)
-            other_edge = next((e for e in self.edges
-                                if e.role == "forward" and e.to_node is mover_node), None)
+            anchor_node, anchor_key = edge.from_node, ("out", edge.from_port_name)
+            mover_node, mover_key = edge.to_node, ("in", edge.to_port_name)
+            other_edge = None  # extend/shrink rightward only, see docstring
         else:
             return
 
@@ -4989,6 +5877,9 @@ class CanvasWindow(QtWidgets.QMainWindow):
             self.inspector.show_edge(selected[0])
         else:
             self.inspector.show_node(None)
+        # Keep the sweep panel's param dropdown in step with the selection
+        # (no-op unless the sweep panel is enabled).
+        self._update_sweep_target()
 
     def delete_selected(self):
         for item in list(self.view.scene().selectedItems()):
@@ -5113,6 +6004,8 @@ class CanvasWindow(QtWidgets.QMainWindow):
             "decode_snr_threshold_db": (
                 node.decode_snr_threshold_db if node.type_name.startswith("rx_") else None),
             "ring_fade_margin_db": node.ring_fade_margin_db,
+            "analog_sensor_mode": node.analog_sensor_mode,
+            "analog_sensor_hz": node.analog_sensor_hz,
             "forward_from": fwd_edge.from_node if fwd_edge is not None else None,
             "forward_channel_params": dict(fwd_edge.channel_params) if fwd_edge is not None else None,
             "return_to": ret_edge.to_node if ret_edge is not None else None,
@@ -5149,7 +6042,9 @@ class CanvasWindow(QtWidgets.QMainWindow):
                                   energy_duty_cycle=clip.get("energy_duty_cycle"),
                                   energy_static_rate=clip.get("energy_static_rate"),
                                   decode_snr_threshold_db=clip.get("decode_snr_threshold_db"),
-                                  ring_fade_margin_db=clip.get("ring_fade_margin_db"))
+                                  ring_fade_margin_db=clip.get("ring_fade_margin_db"),
+                                  analog_sensor_mode=clip.get("analog_sensor_mode"),
+                                  analog_sensor_hz=clip.get("analog_sensor_hz"))
 
         # Recreate the same wiring the original tag had, to the SAME
         # sender/receiver (not a copy of them) -- only if that node is
@@ -5287,7 +6182,20 @@ class CanvasWindow(QtWidgets.QMainWindow):
             candidate = f"{new_type_name}{m.group(1)}"
             if candidate not in self.nodes or candidate == node_id:
                 node_id = candidate
-        payload = list(node_item.payload) if node_item.payload is not None else None
+        # ANALOG special case (both directions), decided BEFORE the
+        # snapshots below: an analog tag has NO payload concept at all --
+        # switching a bit tag to Analog AM/FM must drop its payload/
+        # packets state instead of carrying it into a node whose
+        # NodeItem rejects it (a stale payload makes the inspector treat
+        # the analog tag as a bit tag and crash on its None energy
+        # fields), and switching an analog tag back to bits leaves every
+        # snapshot None here, so add_node()'s fresh-tag defaults (a raw
+        # [1,0,1,1,0] payload, Packets to Send 3, energy defaults)
+        # apply -- exactly what a tag converted back from analog should
+        # start with.
+        new_is_analog = new_type_name in ANALOG_TAG_TYPES
+        payload = None if new_is_analog else (
+            list(node_item.payload) if node_item.payload is not None else None)
         # payload_mode/message_text/chunk_bytes: carried over exactly as-
         # is, same reasoning as payload/decoder_params right below -- a
         # modulation switch changes HOW bits get on the air, not WHAT
@@ -5298,11 +6206,11 @@ class CanvasWindow(QtWidgets.QMainWindow):
         # exactly that: both tags got reset to raw mode, so neither one
         # was transmitting a framed message any more at all. None for a
         # non-tag node (rx_*), matching NodeItem.__init__'s own default.
-        payload_mode = node_item.payload_mode
-        message_text = node_item.message_text
-        chunk_bytes = node_item.chunk_bytes
-        file_bytes = node_item.file_bytes
-        file_name = node_item.file_name
+        payload_mode = None if new_is_analog else node_item.payload_mode
+        message_text = None if new_is_analog else node_item.message_text
+        chunk_bytes = None if new_is_analog else node_item.chunk_bytes
+        file_bytes = None if new_is_analog else node_item.file_bytes
+        file_name = None if new_is_analog else node_item.file_name
         # packets_per_wake: same reasoning -- a modulation switch
         # shouldn't silently reset how many wake-burst repeats this tag
         # is configured for back to the fresh-tag default. add_node()
@@ -5403,6 +6311,8 @@ class CanvasWindow(QtWidgets.QMainWindow):
                                   file_name=file_name, order_seq=order_seq,
                                   packets_per_wake=packets_per_wake,
                                   tag_loss_db=tag_loss_db,
+                                  analog_sensor_mode=node_item.analog_sensor_mode,
+                                  analog_sensor_hz=node_item.analog_sensor_hz,
                                   add_to_scene=reader_partner is None)
         if reader_partner is not None:
             new_item.reader_partner = reader_partner
@@ -5566,14 +6476,16 @@ class CanvasWindow(QtWidgets.QMainWindow):
                         self.status.showMessage(
                             f"Auto-set {rx_item.node_id}'s payload length to "
                             f"{payload_len} bits to match its tag(s).", 5000)
-                if rx_item.decoder_params.get("payload_len_bits") != rx_item.params["payload_len"]:
+                if (rx_item.decoder_params is not None
+                        and rx_item.decoder_params.get("payload_len_bits") != rx_item.params["payload_len"]):
                     rx_item.decoder_params["payload_len_bits"] = rx_item.params["payload_len"]
                     changed = True
             else:
                 # OOK/BPSK: no rx-level payload_len of their own --
                 # derive the decoder's payload_len_bits directly, same
-                # as before.
-                if rx_item.decoder_params.get("payload_len_bits") != payload_len:
+                # as before. (Skipped for rx_analog_fm: no decoder.)
+                if (rx_item.decoder_params is not None
+                        and rx_item.decoder_params.get("payload_len_bits") != payload_len):
                     rx_item.decoder_params["payload_len_bits"] = payload_len
                     changed = True
                     if notify:
@@ -5625,18 +6537,61 @@ class CanvasWindow(QtWidgets.QMainWindow):
             if getattr(rx_item, "avg_len_auto", None) and "avg_len" in rx_item.params:
                 auto_len = ber_theory.recommended_avg_len(
                     rx_item.type_name, bit_rate,
-                    rx_item.params.get("samp_rate", SAMP_RATE),
+                    self.global_samp_rate,
                     rx_item.params.get("m", 2))
                 if rx_item.params.get("avg_len") != auto_len:
                     rx_item.params["avg_len"] = auto_len
                     changed = True
             decoder_samp_rate = (bit_rate if rx_item.type_name in RX_ALREADY_AT_BIT_RATE
-                                  else SAMP_RATE)
-            if (rx_item.decoder_params.get("bit_rate") != decoder_bit_rate
+                                  else self.global_samp_rate)
+            if rx_item.decoder_params is not None and (
+                    rx_item.decoder_params.get("bit_rate") != decoder_bit_rate
                     or rx_item.decoder_params.get("samp_rate") != decoder_samp_rate):
                 rx_item.decoder_params["bit_rate"] = decoder_bit_rate
                 rx_item.decoder_params["samp_rate"] = decoder_samp_rate
                 changed = True
+
+        # FSK / analog-FM receivers must listen at the SAME tones their
+        # tag transmits (sc_f0/sc_f1), and rx_fsk's detector window is one
+        # bit in samples -- copy both from the upstream tag(s) here, the
+        # same place bit_rate gets synced, so a tag edit at Start can
+        # never leave the receiver hunting the wrong frequency. Only
+        # applies when exactly one distinct value is in use (several
+        # differently-tuned tags upstream = a real conflict, leave the
+        # receiver as the user set it rather than guessing).
+        if rx_item.type_name in ("rx_fsk", "rx_analog_fm"):
+            for tone_param in ("sc_f0", "sc_f1"):
+                vals = {t.params.get(tone_param) for t in upstream_tags
+                        if t.params.get(tone_param) is not None}
+                if len(vals) == 1:
+                    val = vals.pop()
+                    if rx_item.params.get(tone_param) != val:
+                        rx_item.params[tone_param] = val
+                        changed = True
+                        if notify:
+                            self.status.showMessage(
+                                f"Auto-set {rx_item.node_id}'s {tone_param} to "
+                                f"{val:g} Hz to match its tag(s).", 5000)
+            if rx_item.type_name == "rx_fsk" and bit_rate is not None:
+                win = max(1, int(round(self.global_samp_rate / float(bit_rate))))
+                if rx_item.params.get("fsk_win") != win:
+                    rx_item.params["fsk_win"] = win
+                    changed = True
+            # Soft hint, all modulations: non-integer samples-per-bit means
+            # the tag's interpreter and the receiver's windows truncate
+            # differently and drift slightly against each other (FSK's
+            # stricter tone-orthogonality rule is a HARD Start block in
+            # _check_known_requirements). Decoding usually still works --
+            # this is advice, not an error -- but nice rates (2 MHz / an
+            # integer) are the well-trodden path.
+            if bit_rate:
+                sps = self.global_samp_rate / float(bit_rate)
+                if abs(sps - round(sps)) > 1e-6 and notify:
+                    self.status.showMessage(
+                        f"Note: {float(bit_rate):g} bit/s = {sps:.2f} samples/bit "
+                        f"(truncated to {int(sps)}). It usually still decodes, but "
+                        "rates that divide the sample rate exactly (e.g. 10000, "
+                        "5000, 2500, 2000) are the tested path.", 12000)
 
         if notify and changed and self.inspector.current_node is rx_item:
             self.inspector.show_node(rx_item)
@@ -5654,8 +6609,282 @@ class CanvasWindow(QtWidgets.QMainWindow):
                     and "tari" in e.from_node.params):
                 e.to_node.params["tari"] = float(e.from_node.params["tari"])
 
+    def _on_global_samp_rate_changed(self, value):
+        self.global_samp_rate = float(value)
+
+    # --- Sweep engine -------------------------------------------------
+    # One param, one element (edge or node), N linearly-spaced steps.
+    # Each step: apply value -> on_start() -> fixed-duration QTimer ->
+    # capture BER+SNR point (existing plot machinery) -> on_stop() ->
+    # next step. The steps list is deliberately a list so a future
+    # multi-param grid is a UI addition, not a rewrite.
+
+    def _on_sweep_enable_toggled(self, checked):
+        self.sweep_controls.setVisible(checked)
+        if checked:
+            self._update_sweep_target()
+            # The sweep panel raises the palette's minimum width; satisfy
+            # it by moving the splitter handle -- the space comes out of
+            # the CANVAS pane, never out of the window. Without this, a
+            # maximized window un-maximizes itself to satisfy the new
+            # minimum (reported). Canvas keeps its own 200px floor; if it
+            # can't give everything, the palette takes what it can.
+            sizes = self.main_splitter.sizes()
+            palette_pane = self.main_splitter.widget(0)
+            if len(sizes) == 3 and palette_pane is not None:
+                want = palette_pane.sizeHint().width() + 16
+                old = sizes[0]
+                new0 = max(old, want)
+                canvas_min = 200  # self.view's own minimum
+                new1 = max(canvas_min, sizes[1] - (new0 - old))
+                new0 = old + (sizes[1] - new1)  # only what the canvas gave
+                if new0 != old:
+                    self.main_splitter.setSizes([new0, new1, sizes[2]])
+
+    def _update_sweep_target(self):
+        """Republishes the sweep param dropdown from the current canvas
+        selection (called on every selection change while the sweep panel
+        is enabled). Edge -> the channel's numeric params; node -> that
+        block type's numeric params. dBm-displayed params (noise, tx
+        power, p_th) are swept in dBm and converted per step."""
+        if not hasattr(self, "sweep_param_combo") or not hasattr(self, "view"):
+            return  # called during __init__, before the panel/view exist
+        combo = self.sweep_param_combo
+        combo.blockSignals(True)
+        combo.clear()
+        self._sweep_target = None
+        if self.sweep_enable.isChecked():
+            selected = self.view.scene().selectedItems()
+            item = selected[0] if len(selected) == 1 else None
+            entries = []  # (label, param_name, is_dbm)
+            if isinstance(item, EdgeItem) and item.channel_params is not None:
+                self._sweep_target = ("edge", item)
+                self.sweep_target_label.setText(
+                    f"Channel: {item.from_node.node_id} → {item.to_node.node_id}")
+                for p in registry.NODE_TYPES["channel"].params:
+                    if p.name in CONFIG_EXCLUDED_PARAMS or not isinstance(p.default, (int, float)):
+                        continue
+                    entries.append((p.label or p.name, p.name, p.name in DBM_PARAM_SPECS))
+                entries.append(("Polarization Loss (dB)", POL_LOSS_KEY, False))
+            elif isinstance(item, NodeItem):
+                self._sweep_target = ("node", item)
+                self.sweep_target_label.setText(
+                    f"Node: {item.node_id} ({item.type_name})")
+                for p in registry.NODE_TYPES[item.type_name].params:
+                    if p.name in CONFIG_EXCLUDED_PARAMS or not isinstance(p.default, (int, float)):
+                        continue
+                    entries.append((p.label or p.name, p.name, p.name in DBM_PARAM_SPECS))
+            else:
+                self.sweep_target_label.setText("Select ONE edge or node")
+            for label, name, is_dbm in entries:
+                combo.addItem(label + (" (dBm)" if is_dbm else ""), (name, is_dbm))
+        combo.blockSignals(False)
+        self._on_sweep_param_changed()
+
+    def _sweep_current_value(self):
+        """The target's current value for the chosen param, in DISPLAY
+        units (dBm where applicable), or None."""
+        if self._sweep_target is None or self.sweep_param_combo.currentData() is None:
+            return None
+        kind, item = self._sweep_target
+        name, is_dbm = self.sweep_param_combo.currentData()
+        raw = (item.channel_params.get(name) if kind == "edge"
+               else item.params.get(name))
+        if raw is None:
+            return None
+        return units.raw_to_dbm(name, float(raw)) if is_dbm else float(raw)
+
+    def _on_sweep_param_changed(self, _idx=0):
+        current = self._sweep_current_value()
+        if current is not None and math.isfinite(current):
+            self.sweep_from_spin.setValue(current)
+            self.sweep_to_spin.setValue(current)
+
+    def _sweep_apply_value(self, state, display_value):
+        """Writes one step's value into the live canvas state, exactly
+        where a hand edit would put it (channel_params / node params),
+        with the same side effects: a swept distance moves the downstream
+        node like a typed distance does; a swept setting on a reader's
+        forward edge mirrors onto its hidden return leg."""
+        name, is_dbm = state["param"], state["is_dbm"]
+        raw = units.dbm_to_raw(name, display_value) if is_dbm else display_value
+        kind, item = state["kind"], state["target"]
+        if kind == "edge":
+            if name == "distance":
+                self.set_channel_edge_distance(item, float(raw))
+            else:
+                item.channel_params[name] = raw
+                shadow = getattr(item, "reader_shadow", None)
+                if shadow is not None and shadow.channel_params is not None:
+                    shadow.channel_params[name] = raw
+            self._update_wake_ranges()
+        else:
+            default = next((p.default for p in
+                            registry.NODE_TYPES[item.type_name].params
+                            if p.name == name), None)
+            item.params[name] = (int(round(raw))
+                                 if isinstance(default, int) else raw)
+
+    def on_run_sweep(self):
+        if self._sweep_state is not None:
+            return  # already running (button is disabled anyway)
+        if self.mw is not None:
+            QtWidgets.QMessageBox.information(
+                self, "Sweep", "Stop the current run before starting a sweep.")
+            return
+        if self._sweep_target is None or self.sweep_param_combo.currentData() is None:
+            QtWidgets.QMessageBox.information(
+                self, "Sweep", "Select one edge or node on the canvas first.")
+            return
+        senders = [n for n in self.nodes.values() if n.type_name == "sender"]
+        tags = [n for n in self.nodes.values() if n.type_name.startswith("tag_")]
+        rxs = [n for n in self.nodes.values() if n.type_name.startswith("rx_")]
+        if not (len(senders) == 1 and len(tags) == 1 and len(rxs) == 1):
+            QtWidgets.QMessageBox.warning(
+                self, "Sweep",
+                "A sweep needs exactly one sender (or reader), one tag and one "
+                "receiver on the canvas -- BER can't be attributed otherwise.")
+            return
+        rx = rxs[0]
+        if rx.decoder_params is None:
+            QtWidgets.QMessageBox.warning(
+                self, "Sweep",
+                "The receiver is analog -- sweeps need a packet receiver "
+                "(there is no BER to plot for a sensor value).")
+            return
+        name, is_dbm = self.sweep_param_combo.currentData()
+        lo, hi = self.sweep_from_spin.value(), self.sweep_to_spin.value()
+        steps = self.sweep_steps_spin.value()
+        values = [lo + (hi - lo) * i / (steps - 1) for i in range(steps)]
+        self._sweep_state = {
+            "kind": self._sweep_target[0], "target": self._sweep_target[1],
+            "param": name, "is_dbm": is_dbm, "values": values, "idx": 0,
+            "rx_id": rx.node_id,
+            "duration_ms": int(self.sweep_duration_spin.value() * 1000),
+        }
+        # Remember what produced the current outputs so the save buttons
+        # can describe them -- outputs themselves persist until the next
+        # Run Sweep replaces them.
+        self._last_sweep_rx_id = rx.node_id
+        self._last_sweep_param_label = name + (" (dBm)" if is_dbm else "")
+        self.sweep_results_table.setRowCount(0)
+        self.sweep_run_button.setEnabled(False)
+        self._sweep_launch_step()
+
+    def _sweep_launch_step(self):
+        state = self._sweep_state
+        value = state["values"][state["idx"]]
+        self._sweep_apply_value(state, value)
+        self.sweep_status_label.setText(
+            f"Step {state['idx'] + 1}/{len(state['values'])}: "
+            f"{state['param']} = {value:g}")
+        self.on_start()
+        if self.mw is None:
+            self._abort_sweep("Start failed -- sweep aborted.")
+            return
+        self._sweep_timer = QtCore.QTimer(self)
+        self._sweep_timer.setSingleShot(True)
+        self._sweep_timer.timeout.connect(self._sweep_step_done)
+        self._sweep_timer.start(state["duration_ms"])
+
+    def _sweep_step_done(self):
+        state = self._sweep_state
+        if state is None:
+            return
+        rx_id = state["rx_id"]
+        stats = self.decoder_ber_stats.get(f"decoder_{rx_id}",
+                                           {"errors": 0, "bits": 0})
+        ber = (stats["errors"] / stats["bits"]) if stats["bits"] else None
+        # The point lands on the SAME BER-vs-SNR plot Capture point uses
+        # -- a distance sweep walks the SNR, so the points trace the
+        # theory curve.
+        self._capture_ber_snr_point(rx_id)
+        row = self.sweep_results_table.rowCount()
+        self.sweep_results_table.insertRow(row)
+        self.sweep_results_table.setItem(row, 0, QtWidgets.QTableWidgetItem(
+            f"{state['values'][state['idx']]:g}"))
+        self.sweep_results_table.setItem(row, 1, QtWidgets.QTableWidgetItem(
+            "--" if ber is None else f"{100.0 * ber:.3g}%"))
+        self.sweep_results_table.setItem(row, 2, QtWidgets.QTableWidgetItem(
+            str(stats["bits"])))
+        self._sweep_internal_stop = True
+        self.on_stop()
+        self._sweep_internal_stop = False
+        state["idx"] += 1
+        if state["idx"] >= len(state["values"]):
+            self.sweep_run_button.setEnabled(True)
+            self.sweep_status_label.setText(
+                f"Sweep complete -- {len(state['values'])} point(s) captured. "
+                "See the BER-vs-SNR plot.")
+            self._sweep_state = None
+            self._show_ber_vs_snr_plot(rx_id)
+        else:
+            self._sweep_launch_step()
+
+    def _on_sweep_save_plot(self):
+        rx_id = self._last_sweep_rx_id
+        if rx_id is None or not self.ber_vs_snr_points.get(rx_id):
+            QtWidgets.QMessageBox.information(
+                self, "Save plot", "No sweep points to save yet -- run a sweep first.")
+            return
+        path, _selected = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save BER plot", "ber_vs_snr.png",
+            "PNG (*.png);;PDF (*.pdf);;SVG (*.svg)")
+        if not path:
+            return
+        if "." not in os.path.basename(path):
+            path += ".png"
+        self._show_ber_vs_snr_plot(rx_id, save_path=path)
+
+    def _on_sweep_save_table(self):
+        if self.sweep_results_table.rowCount() == 0:
+            QtWidgets.QMessageBox.information(
+                self, "Save table", "The sweep results table is empty -- run a sweep first.")
+            return
+        path, _selected = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save sweep table", "sweep_results.csv", "CSV (*.csv)")
+        if not path:
+            return
+        if not path.endswith(".csv"):
+            path += ".csv"
+        try:
+            with open(path, "w", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["swept_param", "value", "ber", "bits"])
+                for row in range(self.sweep_results_table.rowCount()):
+                    writer.writerow(
+                        [self._last_sweep_param_label or ""]
+                        + [self.sweep_results_table.item(row, col).text()
+                           if self.sweep_results_table.item(row, col) else ""
+                           for col in range(3)])
+        except OSError as e:
+            QtWidgets.QMessageBox.warning(self, "Save table", f"Couldn't write file:\n{e}")
+            return
+        self.status.showMessage(f"Sweep table saved to {path}", 6000)
+
+    def _abort_sweep(self, reason):
+        if self._sweep_state is None:
+            return
+        rx_id = self._sweep_state["rx_id"]
+        self._sweep_state = None
+        self.sweep_run_button.setEnabled(True)
+        self.sweep_status_label.setText(reason + " Captured points kept.")
+        if self.mw is not None:
+            self._sweep_internal_stop = True
+            self.on_stop()
+            self._sweep_internal_stop = False
+        if self.ber_vs_snr_points.get(rx_id):
+            self._show_ber_vs_snr_plot(rx_id)
+
     def scene_to_topology(self):
         self._sync_tag_tari_from_senders()
+        # One global sample rate, stamped onto every block at build time
+        # (the per-block "samp_rate*" params are hidden from the inspector
+        # -- the toolbar's Sample rate box is the single place it's set).
+        for item in self.nodes.values():
+            for name in ("samp_rate", "samp_rate_c1", "samp_rate_send"):
+                if name in item.params:
+                    item.params[name] = float(self.global_samp_rate)
         nodes = []
         node_dicts = {}  # node_id -> the dict just appended to `nodes`,
                           # so the receivers loop below can attach
@@ -5671,6 +6900,11 @@ class CanvasWindow(QtWidgets.QMainWindow):
             n = {"id": node_id, "type": item.type_name, "params": params}
             if item.payload is not None:
                 n["payload"] = list(item.payload)
+            if item.analog_sensor_mode is not None:
+                # Analog tags: the middleware's signal-generator settings
+                # (never block params -- see NodeItem.analog_sensor_mode).
+                n["sensor_mode"] = item.analog_sensor_mode
+                n["sensor_hz"] = item.analog_sensor_hz
             nodes.append(n)
             node_dicts[node_id] = n
 
@@ -5741,12 +6975,16 @@ class CanvasWindow(QtWidgets.QMainWindow):
             # Derives/corrects payload_len_bits, bit_rate and samp_rate
             # (and, for FM0/Miller, the receiver's own bit_rate param)
             # from these tags -- see _sync_decoder_params' docstring.
-            # Snapshotting decoder_params AFTER this call (not before)
+            # Runs for rx_analog_fm too: no decoder/payload derives apply,
+            # but its sc_f0/sc_f1 tone sync (match the upstream tag) lives
+            # in the same method. Snapshotting decoder_params AFTER this
+            # call (not before)
             # is what makes sure what actually gets built here is never
             # a stale value the inspector just hadn't refreshed yet.
             self._sync_decoder_params(rx, upstream_tags)
             # The sync can also change the RECEIVER's own params (FM0/
-            # Miller: payload_len, bit_rate), but this receiver's node dict
+            # Miller: payload_len, bit_rate; FSK/analog-FM: sc_f0/sc_f1,
+            # fsk_win), but this receiver's node dict
             # was copied from rx.params at the top of this function, BEFORE
             # the sync -- so the block was built with the stale values and
             # only the next Start caught up. Measured (2026-11-16): a freshly
@@ -5754,6 +6992,9 @@ class CanvasWindow(QtWidgets.QMainWindow):
             # 80, and the first Start decoded nothing. Refresh the copy.
             if rx.node_id in node_dicts:
                 node_dicts[rx.node_id]["params"] = dict(rx.params)
+
+            if rx.decoder_params is None:
+                continue  # rx_analog_fm: float sensor out, no packet decoder
 
             decoder_id = f"decoder_{rx.node_id}"
             params = dict(rx.decoder_params)
@@ -5828,6 +7069,9 @@ class CanvasWindow(QtWidgets.QMainWindow):
                 n["energy_r_bias_ohm"] = item.energy_r_bias_ohm
                 n["energy_duty_cycle"] = item.energy_duty_cycle
                 n["energy_static_rate"] = item.energy_static_rate
+            if item.analog_sensor_mode is not None:
+                n["analog_sensor_mode"] = item.analog_sensor_mode
+                n["analog_sensor_hz"] = item.analog_sensor_hz
             if item.type_name.startswith("rx_"):
                 # decode_snr_threshold_db is receiver-owned (standalone
                 # rx_* node, or a reader's hidden rx half -- which gets
@@ -5877,11 +7121,15 @@ class CanvasWindow(QtWidgets.QMainWindow):
                 edges.append([e.from_node.node_id, e.from_port_name,
                               e.to_node.node_id, e.to_port_name])
         return {"nodes": nodes, "edges": edges,
-                "same_fades_each_run": self.same_fades_checkbox.isChecked()}
+                "same_fades_each_run": self.same_fades_checkbox.isChecked(),
+                "global_samp_rate": float(self.global_samp_rate)}
 
     def _load_layout_dict(self, data):
         # older layouts have no such key -> keep the default (ticked)
         self.same_fades_checkbox.setChecked(bool(data.get("same_fades_each_run", True)))
+        # older layouts have no such key -> keep the current (default) rate
+        if data.get("global_samp_rate"):
+            self.samp_rate_spin.setValue(float(data["global_samp_rate"]))
         self.view.scene().clear()
         self.nodes = {}
         self.edges = []
@@ -5934,6 +7182,8 @@ class CanvasWindow(QtWidgets.QMainWindow):
                 energy_static_rate=n.get("energy_static_rate"),
                 decode_snr_threshold_db=n.get("decode_snr_threshold_db"),
                 ring_fade_margin_db=n.get("ring_fade_margin_db"),  # older layouts: 0
+                analog_sensor_mode=n.get("analog_sensor_mode"),
+                analog_sensor_hz=n.get("analog_sensor_hz"),
                 icon_type_name=icon_type_name,
             )
 
@@ -6081,7 +7331,7 @@ class CanvasWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(self, "Can't start", "\n\n".join(problems))
             return
         try:
-            self.mw = TopologyMiddleware(nodes, edges)
+            self.mw = TopologyMiddleware(nodes, edges, samp_rate=self.global_samp_rate)
         except Exception as e:
             QtWidgets.QMessageBox.warning(self, "Can't start", str(e))
             self.mw = None
@@ -6092,6 +7342,7 @@ class CanvasWindow(QtWidgets.QMainWindow):
         # ordering is what actually fixes the freeze/stutter opening one
         # mid-run used to cause.
         self._open_pending_signal_views()
+        self._open_link_budget()
         try:
             self.mw.start()
         except Exception as e:
@@ -6127,6 +7378,13 @@ class CanvasWindow(QtWidgets.QMainWindow):
         self.inspector.refresh_after_run_state_change()
 
     def on_stop(self):
+        if self._sweep_state is not None and not self._sweep_internal_stop:
+            # User pressed Stop mid-sweep: abort the remaining steps but
+            # keep every point captured so far (the plot still opens).
+            self._sweep_state = None
+            self.sweep_run_button.setEnabled(True)
+            self.sweep_status_label.setText(
+                "Sweep aborted (Stop pressed) -- captured points kept.")
         self.timer.stop()
         # Force-close the signal-view window BEFORE mw.stop() -- its
         # closeEvent tears down every probe it holds via SignalProbe.
@@ -6138,6 +7396,11 @@ class CanvasWindow(QtWidgets.QMainWindow):
         # be used in.
         if self._signal_view_window is not None:
             self._signal_view_window.close()
+        if self._link_budget_window is not None:
+            # Freeze (teardown probes, keep last numbers on screen) --
+            # must happen before mw.stop(), same ordering rule as the
+            # signal-view window above.
+            self._link_budget_window.freeze()
         if self.mw is not None:
             self.mw.stop()
             self.mw = None
@@ -6196,6 +7459,78 @@ class CanvasWindow(QtWidgets.QMainWindow):
         if self._signal_view_window is win:
             self._signal_view_window = None
 
+    def _open_link_budget(self):
+        """Builds the standard power taps and opens the LinkBudgetWindow,
+        if the toolbar's "Link budget" checkbox is ticked. Called from
+        on_start() right after _open_pending_signal_views() -- BEFORE
+        mw.start(), the same stutter-avoidance ordering (SignalProbe
+        lock/connect must hit a not-yet-running flowgraph).
+
+        Tap set, per run topology:
+          - every sender's Carrier_Out ("sender out");
+          - every forward edge's channel out = what the tag actually
+            receives ("tag in") -- with that edge's noise floor;
+          - every tag's reflected output ("tag out");
+          - every return edge's channel out = what the receiver actually
+            sees ("rx in") -- with that edge's noise floor, the row where
+            "signal below noise, detector digs it out" becomes visible.
+        Reader shadow return edges are included (their to_node is the
+        hidden rx; labeled by the reader's visible id)."""
+        if self._link_budget_window is not None:
+            self._link_budget_window.close()
+            self._link_budget_window = None
+        if not self.link_budget_checkbox.isChecked() or self.mw is None:
+            return
+
+        taps = []  # (label, node_id, type_name, port_name, noise_floor_dbm)
+        for node_item in self.nodes.values():
+            if node_item.type_name == "sender":
+                label = (f"reader '{node_item.node_id}' out"
+                         if node_item.reader_partner is not None
+                         else f"sender '{node_item.node_id}' out")
+                taps.append((label, node_item.node_id, "sender", "Carrier_Out", None))
+        for edge in self.edges:
+            if edge.role is None or not edge.live_channel_id:
+                continue
+            floor = None
+            nv = (edge.channel_params or {}).get("noise_volt_c1")
+            if nv:
+                floor = 10.0 * math.log10(float(nv) ** 2) + 30.0
+            if edge.role == "forward":
+                taps.append((f"tag '{edge.to_node.node_id}' in",
+                             edge.live_channel_id, "channel", "out", floor))
+            else:
+                rx = edge.to_node
+                label = (f"reader '{rx.reader_partner.node_id}' rx in"
+                         if rx.reader_partner is not None
+                         else f"rx '{rx.node_id}' in")
+                taps.append((label, edge.live_channel_id, "channel", "out", floor))
+        for node_item in self.nodes.values():
+            if node_item.type_name.startswith("tag_"):
+                out_port = next((p.name for p in registry.NODE_TYPES[
+                    node_item.type_name].ports if p.direction == "out"), None)
+                if out_port:
+                    taps.append((f"tag '{node_item.node_id}' out",
+                                 node_item.node_id, node_item.type_name, out_port, None))
+
+        probes = []
+        for label, node_id, type_name, port_name, floor in taps:
+            if node_id not in self.mw.nodes:
+                continue
+            try:
+                probe = SignalProbe(self.mw, node_id, type_name, port_name)
+            except Exception as e:
+                QtWidgets.QMessageBox.warning(self, "Link budget", f"{label}: {e}")
+                continue
+            probes.append((label, probe, floor))
+        if not probes:
+            return
+        win = LinkBudgetWindow(
+            probes, on_closed=lambda w: setattr(self, "_link_budget_window", None),
+            parent=self)
+        self._link_budget_window = win
+        win.show()
+
     def on_clear(self):
         if self.mw is not None:
             return
@@ -6208,28 +7543,38 @@ class CanvasWindow(QtWidgets.QMainWindow):
         self.inspector.show_node(None)
 
     def _rebuild_decoder_docks(self):
-        """(Re)builds one QDockWidget per receiver on the canvas, each
-        holding that receiver's decoded-packet table, replacing whatever
-        the previous run left behind. Called from on_start() only -- not
-        kept in sync incrementally, since the decoder_id naming
-        (f"decoder_{rx.node_id}") is only meaningful for an actual run.
+        """(Re)builds the ONE "Decoder output" dock: a tabbed panel with
+        one tab PER RECEIVER on the canvas (previously one dock per
+        receiver, tabified by Qt -- same idea, but explicit tabs, and
+        analog receivers get to be ordinary tabs too). Called from
+        on_start() only -- not kept in sync incrementally, since the
+        decoder_id naming (f"decoder_{rx.node_id}") is only meaningful
+        for an actual run.
 
-        Docks rather than a plain QTabWidget: Qt tabifies docks in the
-        same area into an ordinary-looking tab bar (tabifyDockWidget()
-        below), but each tab can also be dragged off into its own
-        floating window and back -- a free "pop one out" feature with no
-        custom detachable-tab code needed.
+        Two tab shapes:
+        - Byte receivers (decoder_params not None): the Fragments table
+          + Reassembled messages splitter, exactly as before (same
+          buttons: Capture point / BER plot / Export CSV).
+        - Analog receivers (rx_analog / rx_analog_fm): a Sensor reading
+          panel -- live value trace, latest/min/max, % of time heard,
+          CSV export. No packets exist to decode; the receiver's
+          Data_Out float stream IS the decoded result. The middleware
+          taps it via AnalogReadingsSink; poll_packets() feeds the
+          panels (_poll_analog_panels).
 
-        Each dock's widget holds TWO tables: the per-fragment log, and a
-        "Reassembled messages" table fed by pkt["message"] in
-        poll_packets() -- stays empty for a raw-bits receiver with no
-        text-mode tag feeding it."""
+        Kept as a dock (not a plain widget) so it can still be floated/
+        moved like any panel."""
         for dock in self.decoder_docks.values():
             self.removeDockWidget(dock)
             dock.deleteLater()
         self.decoder_docks = {}
         self.decoder_tables = {}
         self.message_tables = {}
+        # Analog-receiver panels, keyed by the rx NODE id (not
+        # decoder_id -- analog receivers have no decoder): the QLabel +
+        # trace widget plus the polling bookkeeping (last consumed
+        # absolute sample index, running stats).
+        self.analog_panels = {}
         # Cumulative bit-error-rate bookkeeping, per decoder_id --
         # {"errors": int, "bits": int} -- reset here (a fresh Start),
         # accumulated across polls in poll_packets()/_compute_packet_
@@ -6241,9 +7586,23 @@ class CanvasWindow(QtWidgets.QMainWindow):
         self.decoder_ber_labels = {}
         self.decoder_preambles = {}
 
+        tab_widget = QtWidgets.QTabWidget()
+        dock = QtWidgets.QDockWidget("Decoder output", self)
+        dock.setObjectName("decoder_dock_panel")
+        dock.setWidget(tab_widget)
+        dock.setFeatures(
+            QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetMovable
+            | QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetFloatable
+        )
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.BottomDockWidgetArea, dock)
+        self.decoder_docks["panel"] = dock
+        self.decoder_tabs = tab_widget
+
         receivers = [n for n in self.nodes.values() if n.type_name.startswith("rx_")]
-        prev_dock = None
         for rx in receivers:
+            if rx.decoder_params is None:
+                self._build_analog_tab(rx, tab_widget)
+                continue
             decoder_id = f"decoder_{rx.node_id}"
             self.decoder_ber_stats[decoder_id] = {"errors": 0, "bits": 0}
 
@@ -6426,28 +7785,73 @@ class CanvasWindow(QtWidgets.QMainWindow):
             container_layout.setContentsMargins(2, 2, 2, 2)
             container_layout.addWidget(splitter)
 
-            dock = QtWidgets.QDockWidget(rx.node_id, self)
-            dock.setObjectName(f"decoder_dock_{decoder_id}")
-            dock.setWidget(container)
-            dock.setFeatures(
-                QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetMovable
-                | QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetFloatable
-            )
-            self.addDockWidget(QtCore.Qt.DockWidgetArea.BottomDockWidgetArea, dock)
-            if prev_dock is not None:
-                self.tabifyDockWidget(prev_dock, dock)
-            prev_dock = dock
-
-            self.decoder_docks[decoder_id] = dock
+            tab_widget.addTab(container, rx.node_id)
             self.decoder_tables[decoder_id] = table
             self.message_tables[decoder_id] = message_table
 
         if receivers:
-            # Tabified docks default to showing the LAST one added as the
-            # active tab -- raise() the first receiver's instead, so the
-            # active tab on a fresh Start is predictable rather than
-            # whatever order dict iteration happened to produce.
-            self.decoder_docks[f"decoder_{receivers[0].node_id}"].raise_()
+            # QTabWidget defaults to the LAST-added tab being current --
+            # start on the first receiver's tab instead, so a fresh
+            # Start is predictable rather than dict-order-dependent.
+            tab_widget.setCurrentIndex(0)
+
+    def _build_analog_tab(self, rx, tab_widget):
+        """One Sensor-reading tab for an analog receiver (rx_analog /
+        rx_analog_fm). No Fragments/Reassembled tables -- there are no
+        packets; the receiver's decoded output is the recovered sensor
+        value (0..1, or -1 = nothing heard), which the middleware taps
+        via an AnalogReadingsSink on Data_Out. This tab shows the live
+        value trace + running stats, and exports the tap window to CSV.
+        Polling itself happens in _poll_analog_panels() (called from
+        poll_packets()); here only the widgets + bookkeeping dict."""
+        stats_label = QtWidgets.QLabel("Latest: --   Min: --   Max: --   Heard: --")
+        stats_label.setStyleSheet("font-weight: 600;")
+        stats_label.setToolTip(
+            "Latest / min / max of the decoded sensor value this run (0..1, "
+            "over samples where the receiver heard the tag). 'Heard' is the "
+            "fraction of samples where the tone was detected at all -- drop "
+            "below 100% means the link was out of range or below the "
+            "receiver's SNR threshold for stretches."
+        )
+
+        hint_label = QtWidgets.QLabel(
+            "Decoded value 0..1 (gaps = nothing heard). Compare this trace "
+            "against the tag's Sensor source settings. Window: the last "
+            "~5 s of tapped samples (see Export CSV).")
+        hint_label.setStyleSheet("color: #666666; font-style: italic;")
+        hint_label.setWordWrap(True)
+
+        trace = _ValueTraceWidget()
+
+        export_button = QtWidgets.QPushButton("Export CSV...")
+        export_button.setToolTip(
+            "Export the receiver's decoded value stream (the tapped "
+            "window -- the last ~5 s at 2 MHz, decimated so the file "
+            "stays a sane size; the value only changes every receiver "
+            "FFT, so nothing is lost) as sample index / time / value."
+        )
+        export_button.clicked.connect(
+            lambda _checked=False, rid=rx.node_id: self._export_analog_csv(rid))
+
+        button_row = QtWidgets.QHBoxLayout()
+        button_row.addStretch(1)
+        button_row.addWidget(export_button)
+
+        container = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(container)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.addWidget(stats_label)
+        layout.addWidget(trace)
+        layout.addWidget(hint_label)
+        layout.addLayout(button_row)
+
+        tab_widget.addTab(container, rx.node_id)
+        self.analog_panels[rx.node_id] = {
+            "stats": stats_label, "trace": trace,
+            "cursor": None, "heard": 0, "total": 0,
+            "min": None, "max": None, "latest": None,
+            "trace_values": [],
+        }
 
     def _best_match_packet_ber(self, rx_item, tag_items, pkt):
         """(n_wrong, n_bits) against the closest fragment any upstream tag
@@ -6685,6 +8089,92 @@ class CanvasWindow(QtWidgets.QMainWindow):
                 message_table.setUpdatesEnabled(True)
             message_table.scrollToBottom()
 
+        self._poll_analog_panels()
+
+    def _poll_analog_panels(self):
+        """Analog-receiver half of poll_packets(): pulls each analog
+        receiver's new decoded-value samples from the middleware's
+        AnalogReadingsSink (see _build_analog_tab), updates the tab's
+        stats label and trace widget. Cheap enough per tick: read_analog
+        returns a view-copy of the ~5 s ring buffer; we only DIFF against
+        the last consumed index and decimate the new stretch to a few
+        hundred points for the trace."""
+        if self.mw is None or not getattr(self, "analog_panels", None):
+            return
+        for rx_id, panel in self.analog_panels.items():
+            data = self.mw.read_analog(rx_id)
+            if data is None:
+                continue
+            values, first_abs = data
+            end_abs = first_abs + len(values)
+            cursor = panel["cursor"]
+            if cursor is None or cursor < first_abs:
+                # First poll, or the ring wrapped since the last poll --
+                # take the window as-is and restart the running stats.
+                new = values
+                panel["heard"] = 0
+                panel["total"] = 0
+                panel["min"] = panel["max"] = panel["latest"] = None
+            elif cursor >= end_abs:
+                continue
+            else:
+                new = values[cursor - first_abs:]
+            panel["cursor"] = end_abs
+
+            valid = new[new >= 0.0]
+            panel["total"] += len(new)
+            panel["heard"] += int(len(valid))
+            if len(valid):
+                vmin, vmax, vlast = float(valid.min()), float(valid.max()), float(valid[-1])
+                panel["min"] = vmin if panel["min"] is None else min(panel["min"], vmin)
+                panel["max"] = vmax if panel["max"] is None else max(panel["max"], vmax)
+                panel["latest"] = vlast
+
+            def _fmt(v):
+                return "--" if v is None else f"{v:.3f}"
+            heard_pct = (100.0 * panel["heard"] / panel["total"]) if panel["total"] else 0.0
+            panel["stats"].setText(
+                f"Latest: {_fmt(panel['latest'])}   Min: {_fmt(panel['min'])}   "
+                f"Max: {_fmt(panel['max'])}   Heard: {heard_pct:.0f}%")
+
+            stride = max(1, len(new) // 300)
+            panel["trace_values"] = (panel["trace_values"] + list(new[::stride]))[
+                -_ValueTraceWidget.TRACE_LEN:]
+            panel["trace"].set_values(panel["trace_values"])
+
+    def _export_analog_csv(self, rx_node_id):
+        """Sensor-reading tab's Export CSV: the receiver's decoded value
+        stream from the middleware's AnalogReadingsSink (a ring window,
+        not the whole run -- the tooltip says so), decimated to at most
+        ~200k rows so the file stays a sane size. The value only changes
+        every receiver FFT, so decimation loses nothing meaningful."""
+        if self.mw is None:
+            return
+        data = self.mw.read_analog(rx_node_id)
+        if data is None or len(data[0]) == 0:
+            QtWidgets.QMessageBox.information(
+                self, "Export CSV", "No readings to export yet.")
+            return
+        values, first_abs = data
+        path, _selected = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export sensor readings", f"{rx_node_id}_readings.csv", "CSV (*.csv)")
+        if not path:
+            return
+        stride = max(1, len(values) // 200_000)
+        try:
+            with open(path, "w", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["sample", "time_s", "value"])
+                for i in range(0, len(values), stride):
+                    abs_i = first_abs + i
+                    writer.writerow([abs_i, f"{abs_i / SAMP_RATE:.6f}",
+                                     f"{float(values[i]):.6g}"])
+        except OSError as e:
+            QtWidgets.QMessageBox.warning(self, "Export CSV", f"Couldn't write file:\n{e}")
+            return
+        self.status.showMessage(
+            f"Exported {len(range(0, len(values), stride))} reading(s) to {path}", 6000)
+
     def _export_table_csv(self, table, default_stem):
         """Exports a user-chosen contiguous row range (1-indexed,
         inclusive, against this table's CURRENTLY DISPLAYED rows -- see
@@ -6832,7 +8322,8 @@ class CanvasWindow(QtWidgets.QMainWindow):
             lp["ret_noise_volt_c1"],
             fwd_distance_m=lp["fwd_distance_m"],
             fwd_path_loss_exp=lp["fwd_path_loss_exp"],
-            ret_path_loss_exp=lp["ret_path_loss_exp"])
+            ret_path_loss_exp=lp["ret_path_loss_exp"],
+            swing_scale=(2.0 / math.pi if tag.type_name == "tag_fsk" else 1.0))
 
     def _resolve_decision_snr_for_tag(self, tag, rx):
         """The BER plot's SNR for tag's current link to rx: E = a^2 /
@@ -6933,7 +8424,7 @@ class CanvasWindow(QtWidgets.QMainWindow):
             f"{len(self.ber_vs_snr_points[rx_node_id])} point(s) so far for {rx_node_id}",
             6000)
 
-    def _show_ber_vs_snr_plot(self, rx_node_id):
+    def _show_ber_vs_snr_plot(self, rx_node_id, save_path=None):
         """"Show BER vs SNR Plot" button, Fragments pane -- opens a
         plain matplotlib window (Geethika's own pick over an embedded
         panel: simpler, free pan/zoom/save) with the ONE theory curve
@@ -6945,7 +8436,12 @@ class CanvasWindow(QtWidgets.QMainWindow):
         different SNR conventions and placed points in a fourth.
         A separate window, not tied to this dock -- capturing another
         point afterward doesn't live-update an already-open plot;
-        re-click this button to see the new point on a fresh one."""
+        re-click this button to see the new point on a fresh one.
+
+        save_path: instead of showing, write the figure to this file
+        (PNG/PDF/SVG by extension) -- used by the sweep panel's
+        "Save plot..." button. Points live in self.ber_vs_snr_points
+        either way, so saving can happen any time after a sweep."""
         try:
             import matplotlib
             matplotlib.use("QtAgg")
@@ -7039,7 +8535,12 @@ class CanvasWindow(QtWidgets.QMainWindow):
         ax.grid(True, which="both", alpha=0.3)
         ax.legend(fontsize=8, loc="lower left")
         fig.tight_layout()
-        plt.show(block=False)
+        if save_path:
+            fig.savefig(save_path, dpi=150, bbox_inches="tight")
+            plt.close(fig)
+            self.status.showMessage(f"Plot saved to {save_path}", 6000)
+        else:
+            plt.show(block=False)
 
     def _show_message_table_context_menu(self, message_table, rx_node_id, pos):
         """Right-click on a completed row in a receiver's "Reassembled

@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: GPL-3.0
 #
 # GNU Radio Python Flow Graph
-# Title: Tag ANALOG (Backscatter)
+# Title: Tag ANALOG AM (Backscatter)
 # GNU Radio version: 3.10.12.0
 
 import os
@@ -62,9 +62,9 @@ import threading
 
 
 class backscatter_tag_analog(gr.hier_block2):
-    def __init__(self, alpha=0.01, analog_mode=0, as_imag=0.02, as_real=0.05, bit_rate=10e3, custom_g0_magnitude=0.2, custom_g0_phase_deg=0.0, custom_g1_mag=0.85, custom_g1_phase_deg=180.0, enable_gated=1, mod_depth=0.8, p_th=0.001, packet_bits=16, samp_rate=2e6, slot_id=0):
+    def __init__(self, alpha=0.01, analog_mode=0, as_imag=0.02, as_real=0.05, bit_rate=10e3, custom_g0_magnitude=0.2, custom_g0_phase_deg=0.0, custom_g1_mag=0.85, custom_g1_phase_deg=180.0, enable_gated=1, min_spread=0, mod_depth=0.8, p_th=0.001, packet_bits=16, samp_rate=2e6, slot_id=0):
         gr.hier_block2.__init__(
-            self, "Tag ANALOG (Backscatter)",
+            self, "Tag ANALOG AM (Backscatter)",
                 gr.io_signature.makev(2, 2, [gr.sizeof_gr_complex*1, gr.sizeof_float*1]),
                 gr.io_signature(1, 1, gr.sizeof_gr_complex*1),
         )
@@ -82,6 +82,7 @@ class backscatter_tag_analog(gr.hier_block2):
         self.custom_g1_mag = custom_g1_mag
         self.custom_g1_phase_deg = custom_g1_phase_deg
         self.enable_gated = enable_gated
+        self.min_spread = min_spread
         self.mod_depth = mod_depth
         self.p_th = p_th
         self.packet_bits = packet_bits
@@ -96,6 +97,7 @@ class backscatter_tag_analog(gr.hier_block2):
             bit_rate=10e3,
             enable_mac=enable_gated,
             packet_bits=packet_bits,
+            pie_bits='0,1,0,1',
             samp_rate=samp_rate,
             slot_id=slot_id,
             tari=12.5,
@@ -105,7 +107,7 @@ class backscatter_tag_analog(gr.hier_block2):
             alpha=alpha,
             p_th=p_th,
         )
-        self.epy_block_0 = epy_block_0.auto_normalizer(alpha=0.005, min_spread=)
+        self.epy_block_0 = epy_block_0.auto_normalizer(alpha=0.005, min_spread=min_spread)
         self.complex_gamma_modulator_0 = complex_gamma_modulator(
             as_imag=as_imag,
             as_real=as_real,
@@ -203,6 +205,13 @@ class backscatter_tag_analog(gr.hier_block2):
     def set_enable_gated(self, enable_gated):
         self.enable_gated = enable_gated
         self.tag_pie_decoder_0.set_enable_mac(self.enable_gated)
+
+    def get_min_spread(self):
+        return self.min_spread
+
+    def set_min_spread(self, min_spread):
+        self.min_spread = min_spread
+        self.epy_block_0.min_spread = self.min_spread
 
     def get_mod_depth(self):
         return self.mod_depth

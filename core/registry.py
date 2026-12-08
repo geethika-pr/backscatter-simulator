@@ -232,6 +232,93 @@ NODE_TYPES = {
         ],
     ),
 
+    "tag_fsk": NodeType(
+        class_module="backscatter_tag_fsk",
+        class_name="backscatter_tag_fsk",
+        ports=[
+            Port("Carrier_In", "in", "complex"),
+            Port("Data_In", "in", "byte"),
+            Port("out", "out", "complex"),
+        ],
+        params=[
+            Param("slot_id", 0, basic=True, label="Assigned Slot ID"),
+            Param("packet_bits", 16000, basic=True, label="Number of Packet Bits"),
+            Param("bit_rate", 10e3, basic=True, label="Bit Rate"),
+            Param("enable_gated", 1, basic=False, label="Gated Mode"),
+
+            Param("pie_bits", "0,1,0,1", basic=False, label="Expected Command Bits"),
+            # Same role as on tag_ook: copied from the sender at Start, not typed.
+            Param("tari", 12.5, basic=False, label="Tari (from sender, µs)"),
+            Param("p_th", 3.16e-5, basic=False, label="Harvesting Threshold"),  # -15 dBm: passive UHF chip
+            Param("alpha", 0.01, basic=False, label="Alpha Factor"),
+            Param("as_real", 0.05, basic=False, label="Structural Scattering (Real)"),
+            Param("as_imag", 0.0, basic=False, label="Structural Scattering (Imag)"),
+            # OOK-style absorb/reflect gammas are what GRC_STEPS prescribes for
+            # the FSK tag (the bits live in the subcarrier frequency, not here).
+            Param("gamma0_mag", 0.1, basic=False, label="Gamma 0 Magnitude"),
+            Param("gamma0_phase_deg", 180.0, basic=False, label="Gamma 0 Phase"),
+            Param("gamma1_mag", 0.9, basic=False, label="Gamma 1 Magnitude"),
+            Param("gamma1_phase_deg", 180.0, basic=False, label="Gamma 1 Phase"),
+            # Subcarrier tones the switch toggles between (mode 0 = FSK). The
+            # receiver must use the SAME f0/f1 -- _sync_decoder_params() copies
+            # them from the tag at Start. |f1-f0| a whole multiple of the bit
+            # rate keeps the tones orthogonal in the detector's one-bit window.
+            Param("sc_f0", 50e3, basic=False, label="Subcarrier f0 (bit 0, Hz)"),
+            Param("sc_f1", 100e3, basic=False, label="Subcarrier f1 (bit 1, Hz)"),
+            # Duty cycle of the switching square wave: 0.5 puts all the power
+            # in the odd harmonics (1/n^2); other p/q values make harmonics
+            # n = k*q vanish -- the HarmonicID identification trick.
+            Param("sc_duty", 0.5, basic=False, label="Switch Duty Cycle"),
+
+            Param("samp_rate", 2e6, basic=False, label="Sample Rate"),
+        ],
+    ),
+
+    "tag_analog_fm": NodeType(
+        class_module="backscatter_tag_analog_fm",
+        class_name="backscatter_tag_analog_fm",
+        ports=[
+            Port("Carrier_In", "in", "complex"),
+            # NOT Data_In/byte -- a continuous sensor waveform (float), fed by
+            # the middleware's own demo source (a slow 0..1 sine), same gap the
+            # old tag_analog had. No payload/packets UI on this type.
+            Port("Signal_In", "in", "float"),
+            Port("out", "out", "complex"),
+        ],
+        params=[
+            Param("slot_id", 0, basic=True, label="Assigned Slot ID"),
+            Param("packet_bits", 16, basic=True, label="Number of Packet Bits"),
+            Param("bit_rate", 10e3, basic=True, label="Bit Rate"),
+            Param("enable_gated", 1, basic=False, label="Gated Mode"),
+            Param("analog_mode", 0, basic=True, label="Analog Mode"),  # 0 amplitude preset / 1 phase preset / 2 custom gammas
+            # Auto-normalizer minimum dynamic range before it scales the
+            # sensor input (block param since the 2026-11-25 GRC rebuild).
+            # MUST stay > 0: with 0 the gain blows up whenever the sensor
+            # wave pauses near an extremum (a triangle/sine apex), and the
+            # recovered value clips at the rails until the EMAs re-diverge
+            # -- observed as long flat tops/bottoms in the Sensor tab.
+            Param("min_spread", 0.1, basic=False, label="Normalizer Min Spread"),
+
+            Param("mod_depth", 0.8, basic=False, label="Modulation Depth"),
+            Param("p_th", 3.16e-5, basic=False, label="Harvesting Threshold"),  # -15 dBm: passive UHF chip
+            Param("alpha", 0.01, basic=False, label="Alpha Factor"),
+            Param("as_real", 0.05, basic=False, label="Structural Scattering (Real)"),
+            Param("as_imag", 0.02, basic=False, label="Structural Scattering (Imag)"),
+            # Same custom_* naming the old tag_analog used -- real names, not a typo.
+            Param("custom_g0_magnitude", 0.2, basic=False, label="Custom Gamma 0 Magnitude"),
+            Param("custom_g0_phase_deg", 0.0, basic=False, label="Custom Gamma 0 Phase"),
+            Param("custom_g1_mag", 0.85, basic=False, label="Custom Gamma 1 Magnitude"),
+            Param("custom_g1_phase_deg", 180.0, basic=False, label="Custom Gamma 1 Phase"),
+            # VCO mapping: sensor value 0 -> sc_f0, 1 -> sc_f1 (mode 1 of the
+            # subcarrier switch). The rx must use the SAME pair.
+            Param("sc_f0", 50e3, basic=False, label="Subcarrier at value 0 (Hz)"),
+            Param("sc_f1", 60e3, basic=False, label="Subcarrier at value 1 (Hz)"),
+            Param("sc_duty", 0.5, basic=False, label="Switch Duty Cycle"),
+
+            Param("samp_rate", 2e6, basic=False, label="Sample Rate"),
+        ],
+    ),
+
     # --- receivers ---
     # All five share the same two input ports (Antenna_In, Tx_Leakage_In).
     # Tx_Leakage_In is a topology-level connection (wired to the sender's
@@ -447,6 +534,65 @@ NODE_TYPES = {
         ],
     ),
 
+    "rx_fsk": NodeType(
+        class_module="backscatter_rx_fsk",
+        class_name="backscatter_rx_fsk",
+        ports=[
+            Port("Antenna_In", "in", "complex"),
+            Port("Tx_Leakage_In", "in", "complex"),
+            Port("Data_Out", "out", "byte"),
+        ],
+        params=[
+            Param("si_enable", 0, basic=True, label="Add Transmitter Leakage"),
+            # Must match the tag's tones -- copied from the upstream tag at
+            # Start by _sync_decoder_params(), like fsk_win below.
+            Param("sc_f0", 50e3, basic=False, label="Subcarrier f0 (bit 0, Hz)"),
+            Param("sc_f1", 100e3, basic=False, label="Subcarrier f1 (bit 1, Hz)"),
+            # Detector integration window in samples -- one bit = samp_rate /
+            # bit_rate. Auto-filled from the tag's bit rate at Start; only
+            # overridden by hand for a deliberate mismatch test.
+            Param("fsk_win", 200, basic=False, label="Detector Window (samples)"),
+            Param("si_isolation_db", 30.0, basic=False, label="Leakage Isolation (dB)"),
+            Param("leak_phase_deg", 180.0, basic=False, label="Leakage Angle (deg)"),
+            Param("samp_rate", 2e6, basic=False, label="Sample Rate"),
+            # NOTE: the generated block also keeps dc_len/enable_avg/avg_len
+            # from its rx_ook copy, but they are NOT wired to anything in the
+            # flowgraph (setters store, nothing reads) -- deliberately left out
+            # of the registry so the inspector doesn't show dead controls.
+        ],
+    ),
+
+    "rx_analog_fm": NodeType(
+        class_module="backscatter_rx_analog_fm",
+        class_name="backscatter_rx_analog_fm",
+        ports=[
+            Port("Antenna_In", "in", "complex"),
+            Port("Tx_Leakage_In", "in", "complex"),
+            # FLOAT, not byte: the tracked sensor value 0..1 (or -1 = nothing
+            # heard). No packet decoder downstream -- no Fragments table for
+            # this receiver, use "View signal" on Data_Out to watch the value.
+            Port("Data_Out", "out", "float"),
+        ],
+        params=[
+            Param("si_enable", 0, basic=True, label="Add Transmitter Leakage"),
+            # Must match the tag's mapping -- copied from the upstream tag at
+            # Start by _sync_decoder_params().
+            Param("sc_f0", 50e3, basic=False, label="Subcarrier at value 0 (Hz)"),
+            Param("sc_f1", 60e3, basic=False, label="Subcarrier at value 1 (Hz)"),
+            # Which harmonic of the switching square wave to read. 1 = the
+            # fundamental; odd n only at 50% duty (even ones don't exist).
+            # Higher n = finer frequency resolution but ~20*log10(n) dB weaker
+            # (the Unlocking-sensing trade-off).
+            Param("harmonic", 1, basic=False, label="Harmonic to Track"),
+            Param("fft_size", 4096, basic=False, label="FFT Size (samples)"),
+            # Detection threshold above the band median, in dB (the papers use 10).
+            Param("snr_db", 10.0, basic=False, label="Detection Threshold (dB)"),
+            Param("si_isolation_db", 30.0, basic=False, label="Leakage Isolation (dB)"),
+            Param("leak_phase_deg", 180.0, basic=False, label="Leakage Angle (deg)"),
+            Param("samp_rate", 2e6, basic=False, label="Sample Rate"),
+        ],
+    ),
+
     "rx_analog": NodeType(
         class_module="backscatter_rx_analog",
         class_name="backscatter_rx_analog",
@@ -621,8 +767,13 @@ MODULATION_MAP = {
     "BPSK":   {"tag_type": "tag_bpsk",   "rx_type": "rx_bpsk"},
     "FM0":    {"tag_type": "tag_fm0",    "rx_type": "rx_fm0"},
     "Miller": {"tag_type": "tag_miller", "rx_type": "rx_miller"},
-    "Analog": {"tag_type": "tag_analog", "rx_type": "rx_analog"},
-    # Analog's tag entry takes a different second input (Signal_In/float,
-    # not Data_In/byte) -- see the NODE_TYPES module note. A generic
-    # bit-payload builder will need a branch for this one specifically.
+    "FSK":    {"tag_type": "tag_fsk",    "rx_type": "rx_fsk"},
+    "Analog AM": {"tag_type": "tag_analog", "rx_type": "rx_analog"},
+    # Both analog types take a continuous sensor waveform on Signal_In
+    # (float), not a bitstream -- the middleware feeds them from its
+    # built-in signal generator (UI-selectable wave + frequency). They
+    # are placeable and in the modulation switcher, but the FIXED
+    # payload-based builders (BackscatterMiddleware/build_fixed_topology)
+    # still raise NotImplementedError for them, same as before.
+    "Analog FM": {"tag_type": "tag_analog_fm", "rx_type": "rx_analog_fm"},
 }
